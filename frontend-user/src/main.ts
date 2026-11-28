@@ -47,7 +47,17 @@ type Attempt = {
   correct_count: number;
   time_limit_minutes: number;
   remaining_seconds: number | null;
+  deadline_at: string | null;
   questions: AttemptQuestion[];
+};
+type ActiveAttemptSummary = {
+  id: number; test_id: number; test_name: string; test_mode: 'exam' | 'classifier';
+  feedback_mode: 'practice' | 'exam'; started_at: string; total_questions: number;
+  answered_count: number; remaining_seconds: number | null; deadline_at: string | null;
+};
+type AttemptHistoryItem = {
+  id: number; test_name: string; finished_at: string; total_questions: number;
+  correct_count: number; percentage: number; spent_seconds: number;
 };
 type Result = {
   attempt_id: number; test_name: string; total: number; answered: number; correct: number;
@@ -56,7 +66,7 @@ type Result = {
   topic_stats?: Array<{ topic: string; total: number; correct: number; percentage: number }>;
   review?: ReviewItem[];
 };
-type ReviewItem = { order_index: number; question_text: string; answers: Answer[]; selected_answer_id: number | null; correct_answer_id: number | null; is_correct: boolean | null; explanation?: string | null };
+type ReviewItem = { question_id?: number | null; order_index: number; question_text: string; answers: Answer[]; selected_answer_id: number | null; correct_answer_id: number | null; is_correct: boolean | null; explanation?: string | null };
 type UserSummary = { id?: number; full_name: string };
 type Preferences = { feedbackMode: 'practice' | 'exam'; questionCount: number; autoAdvanceSeconds: number };
 
@@ -199,17 +209,20 @@ function modal(title: string, body: string, confirmText = 'Tasdiqlash'): Promise
 async function showHome(): Promise<void> {
   clearTimer(); clearAutoAdvance(); setBack(); loading();
   try {
-    const [tests, activeAttempt] = await Promise.all([
+    const [tests, activeAttempt, historyItems] = await Promise.all([
       api<TestItem[]>('/api/tests'),
-      api<Attempt | null>('/api/attempts/active'),
+      api<ActiveAttemptSummary | null>('/api/attempts/active'),
+      api<AttemptHistoryItem[]>('/api/attempts/history'),
     ]);
     const me = currentUser || { full_name: 'Foydalanuvchi' };
-    const resume = activeAttempt ? `<section class="resume-card"><div><span class="badge warning">Tugallanmagan</span><h2>${escapeHtml(activeAttempt.test_name)}</h2><p>${activeAttempt.questions.filter(item => item.selected_answer_id !== null).length}/${activeAttempt.total_questions} ta belgilangan</p></div><button class="primary" id="resume-attempt">Davom etish</button></section>` : '';
+    const resume = activeAttempt ? `<section class="resume-card"><div><span class="badge warning">Tugallanmagan</span><h2>${escapeHtml(activeAttempt.test_name)}</h2><p>${activeAttempt.answered_count}/${activeAttempt.total_questions} ta belgilangan · ${activeAttempt.answered_count < activeAttempt.total_questions ? activeAttempt.answered_count + 1 : activeAttempt.total_questions}-savoldan davom etadi</p></div><button class="primary" id="resume-attempt">Davom etish</button></section>` : '';
+    const history = historyItems.length ? `<section><div class="section-title"><h2>So‘nggi natijalar</h2><span>${historyItems.length} ta</span></div><div class="test-grid">${historyItems.slice(0, 6).map(item => `<article class="test-card"><div class="test-icon">${item.percentage}%</div><div class="test-info"><h3>${escapeHtml(item.test_name)}</h3><p>${item.correct_count}/${item.total_questions} to‘g‘ri · ${new Date(item.finished_at).toLocaleDateString('uz-UZ')}</p></div></article>`).join('')}</div></section>` : '';
     app.innerHTML = `<main class="page home-page">
       <header class="welcome"><div><p class="eyebrow">Testlar</p><h1>Salom, ${escapeHtml(me.full_name)}!</h1><p>Kerakli testni tanlang, yakunda natijangizni ko'rasiz.</p></div><div class="avatar"><img src="${logoUrl}" alt="Davlat bojxona xizmati logosi"></div></header>
       ${resume}<details class="test-settings"><summary>Test sozlamalari</summary><div class="settings-grid"><label>Rejim<select id="feedback-mode"><option value="practice" ${preferences.feedbackMode === 'practice' ? 'selected' : ''}>Mashq: javob darhol ko‘rinadi</option><option value="exam" ${preferences.feedbackMode === 'exam' ? 'selected' : ''}>Imtihon: natija oxirida</option></select></label><label>Savollar soni<select id="question-count"><option value="0" ${preferences.questionCount === 0 ? 'selected' : ''}>Testdagi barchasi</option><option value="10" ${preferences.questionCount === 10 ? 'selected' : ''}>10 ta</option><option value="20" ${preferences.questionCount === 20 ? 'selected' : ''}>20 ta</option><option value="50" ${preferences.questionCount === 50 ? 'selected' : ''}>50 ta</option></select></label><label>Keyingi savol<select id="auto-advance"><option value="0" ${preferences.autoAdvanceSeconds === 0 ? 'selected' : ''}>Avtomatik o‘tmasin</option><option value="3" ${preferences.autoAdvanceSeconds === 3 ? 'selected' : ''}>3 soniyada</option><option value="5" ${preferences.autoAdvanceSeconds === 5 ? 'selected' : ''}>5 soniyada</option></select></label></div></details>
       <section><div class="section-title"><h2>Faol testlar</h2><span>${tests.length} ta</span></div><div class="test-grid">${tests.length ? tests.map(test => `
         <article class="test-card" data-test-id="${test.id}"><div class="test-icon">${test.test_mode === 'classifier' ? 'A' : 'T'}</div><div class="test-info"><h3>${escapeHtml(test.name)}</h3><p>${test.test_mode === 'classifier' ? 'Savollarni ajratish sinovi' : `${test.total_questions} ta savol`}${test.time_limit_minutes ? `, ${test.time_limit_minutes} daqiqa` : ', vaqt cheklanmagan'}</p></div><button class="circle-button" aria-label="Boshlash">›</button></article>`).join('') : '<div class="empty">Hozircha faol test mavjud emas.</div>'}</div></section>
+      ${history}
     </main>`;
     document.querySelector('#resume-attempt')?.addEventListener('click', () => activeAttempt && openAttempt(activeAttempt.id));
     document.querySelector('#feedback-mode')?.addEventListener('change', event => { preferences.feedbackMode = (event.target as HTMLSelectElement).value as Preferences['feedbackMode']; savePreferences(); });
@@ -240,7 +253,12 @@ async function startTest(testId: number, test: TestItem): Promise<void> {
 
 async function openAttempt(attemptId: number): Promise<void> {
   loading('Test yuklanmoqda...');
-  try { currentAttempt = await api<Attempt>(`/api/attempts/${attemptId}`); currentIndex = 0; renderAttempt(); }
+  try {
+    currentAttempt = await api<Attempt>(`/api/attempts/${attemptId}`);
+    const firstUnanswered = currentAttempt.questions.findIndex(item => item.selected_answer_id === null);
+    currentIndex = firstUnanswered >= 0 ? firstUnanswered : Math.max(0, currentAttempt.questions.length - 1);
+    renderAttempt();
+  }
   catch (error) { toast(error instanceof Error ? error.message : String(error)); await showHome(); }
 }
 
@@ -248,18 +266,17 @@ function clearTimer(): void { if (timerId !== null) { window.clearInterval(timer
 function clearAutoAdvance(): void { if (autoAdvanceTimerId !== null) { window.clearTimeout(autoAdvanceTimerId); autoAdvanceTimerId = null; } }
 function formatTime(seconds: number): string { const m = Math.floor(seconds / 60); const s = seconds % 60; return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`; }
 
-function startTimer(initial: number | null): void {
+function startTimer(initial: number | null, deadlineAt: string | null): void {
   clearTimer(); if (initial === null || !currentAttempt) return;
-  let remaining = initial;
+  const deadlineMs = deadlineAt ? new Date(deadlineAt).getTime() : Date.now() + initial * 1000;
   const update = () => {
     const element = document.querySelector<HTMLElement>('#timer');
     if (!element) return;
-    const safeRemaining = Math.max(0, remaining);
+    const safeRemaining = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
     if (currentAttempt) currentAttempt.remaining_seconds = safeRemaining;
     element.textContent = formatTime(safeRemaining);
-    element.classList.toggle('danger', remaining <= 300);
-    if (remaining <= 0) { clearTimer(); void finishTest(true); }
-    remaining -= 1;
+    element.classList.toggle('danger', safeRemaining <= 300);
+    if (safeRemaining <= 0) { clearTimer(); void finishTest(true); }
   };
   update(); timerId = window.setInterval(update, 1000);
 }
@@ -291,7 +308,7 @@ function renderAttempt(): void {
       return `<button class="answer ${cls}" data-answer-id="${answer.id}" ${isLocked ? 'disabled' : ''}><span>${String.fromCharCode(65 + index)}</span><b>${escapeHtml(answer.text)}</b></button>`;
     }).join('')}</div>${explanation}<button class="report-question" id="report-question" type="button">Savolda muammo bor</button></article><div class="pager"><button class="ghost" id="prev" ${currentIndex === 0 ? 'disabled' : ''}>Oldingi</button><button class="ghost" id="next" ${currentIndex === currentAttempt.questions.length - 1 ? 'disabled' : ''}>Keyingi</button></div><div class="finish-row"><button class="finish finish-inline" id="finish">Testni yakunlash</button></div></section>
   </main>`;
-  startTimer(currentAttempt.remaining_seconds);
+  startTimer(currentAttempt.remaining_seconds, currentAttempt.deadline_at);
   document.querySelectorAll<HTMLElement>('[data-index]').forEach(button => button.addEventListener('click', () => { currentIndex = Number(button.dataset.index); renderAttempt(); }));
   document.querySelectorAll<HTMLButtonElement>('[data-answer-id]').forEach(button => button.addEventListener('click', () => answerCurrent(Number(button.dataset.answerId))));
   document.querySelector('#report-question')?.addEventListener('click', () => reportCurrentQuestion(question));
@@ -314,7 +331,7 @@ function renderClassifierAttempt(): void {
     <details class="question-picker"><summary><span>${question.order_index}-savol / ${currentAttempt.total_questions}</span><b>Savollar ro'yxati</b></summary><nav class="question-nav" id="question-nav">${currentAttempt.questions.map((item, index) => `<button class="q-dot ${index === currentIndex ? 'current' : ''} ${item.is_correct === true ? 'correct' : item.selected_answer_id === 0 ? 'wrong' : ''}" data-index="${index}">${index + 1}</button>`).join('')}</nav></details>
     <section class="question-wrap"><div class="progress-line"><span>${question.order_index}-savol / ${currentAttempt.total_questions}</span><span>${answered} ta belgilandi</span></div><article class="question-card classifier-card"><h2>${escapeHtml(question.question_text)}</h2>${question.answers.length ? `<div class="readonly-answers">${question.answers.map((answer, index) => `<div><span>${String.fromCharCode(65 + index)}</span><b>${escapeHtml(answer.text)}</b></div>`).join('')}</div>` : ''}<div class="classifier-actions"><button class="appeared ${appearedSelected ? 'selected' : ''}" id="appeared" ${isLocked ? 'disabled' : ''}>Tushgan</button><button class="missed ${missedSelected ? 'selected' : ''}" id="missed" ${isLocked ? 'disabled' : ''}>Tushmagan</button></div>${question.checking_answer_id != null ? '<p class="classifier-note">Belgilanmoqda...</p>' : question.selected_answer_id !== null ? '<p class="classifier-note">Qaroringiz saqlandi</p>' : '<p class="classifier-note">Savol o‘tgan yili tushgan deb o‘ylasangiz “Tushgan”ni bosing.</p>'}</article><div class="pager"><button class="ghost" id="prev" ${currentIndex === 0 ? 'disabled' : ''}>Oldingi</button><button class="ghost" id="next" ${currentIndex === currentAttempt.questions.length - 1 ? 'disabled' : ''}>Keyingi</button></div><div class="finish-row"><button class="finish finish-inline" id="finish">Sinovni yakunlash</button></div></section>
   </main>`;
-  startTimer(currentAttempt.remaining_seconds);
+  startTimer(currentAttempt.remaining_seconds, currentAttempt.deadline_at);
   document.querySelectorAll<HTMLElement>('[data-index]').forEach(button => button.addEventListener('click', () => { currentIndex = Number(button.dataset.index); renderAttempt(); }));
   document.querySelector('#appeared')?.addEventListener('click', () => classifyCurrent(true));
   document.querySelector('#missed')?.addEventListener('click', () => classifyCurrent(false));
@@ -453,9 +470,20 @@ function showResult(result: Result): void {
   const minutes = Math.floor(result.spent_seconds / 60); const seconds = result.spent_seconds % 60;
   const isClassifier = result.test_mode === 'classifier';
   const topics = result.topic_stats?.length ? `<div class="topic-results">${result.topic_stats.map(item => `<div><span>${escapeHtml(item.topic)}</span><b>${item.correct}/${item.total} (${item.percentage}%)</b></div>`).join('')}</div>` : '';
-  app.innerHTML = `<main class="page result-page"><section class="result-card"><div class="result-emoji">${isClassifier ? 'OK' : result.percentage >= 70 ? 'OK' : '!'}</div><h1>${escapeHtml(result.test_name)}</h1><div class="score-ring" style="--score:${result.percentage}"><div><strong>${isClassifier ? result.answered : `${result.percentage}%`}</strong><span>${isClassifier ? 'belgilandi' : 'natija'}</span></div></div><h2>${isClassifier ? 'Ajratish yakunlandi' : evaluation(result.percentage)}</h2><div class="result-stats"><div><span>T</span><strong>${result.correct}</strong><small>${isClassifier ? 'Tushgan' : "To'g'ri"}</small></div><div><span>N</span><strong>${result.incorrect}</strong><small>${isClassifier ? 'Tushmagan' : "Noto'g'ri"}</small></div><div><span>J</span><strong>${result.unanswered}</strong><small>Javobsiz</small></div><div><span>V</span><strong>${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}</strong><small>Vaqt</small></div></div>${isClassifier ? '' : topics}<div class="result-actions">${!isClassifier && result.review?.length ? '<button class="secondary" id="review-result">Javoblarni ko‘rish</button>' : ''}<button class="secondary" id="share-result">Natijani rasm qilish</button><button class="primary" id="retry-test">Qayta ishlash</button><button class="ghost" id="home">Bosh sahifa</button></div></section></main>`;
+  app.innerHTML = `<main class="page result-page"><section class="result-card"><div class="result-emoji">${isClassifier ? 'OK' : result.percentage >= 70 ? 'OK' : '!'}</div><h1>${escapeHtml(result.test_name)}</h1><div class="score-ring" style="--score:${result.percentage}"><div><strong>${isClassifier ? result.answered : `${result.percentage}%`}</strong><span>${isClassifier ? 'belgilandi' : 'natija'}</span></div></div><h2>${isClassifier ? 'Ajratish yakunlandi' : evaluation(result.percentage)}</h2><div class="result-stats"><div><span>T</span><strong>${result.correct}</strong><small>${isClassifier ? 'Tushgan' : "To'g'ri"}</small></div><div><span>N</span><strong>${result.incorrect}</strong><small>${isClassifier ? 'Tushmagan' : "Noto'g'ri"}</small></div><div><span>J</span><strong>${result.unanswered}</strong><small>Javobsiz</small></div><div><span>V</span><strong>${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}</strong><small>Vaqt</small></div></div>${isClassifier ? '' : topics}<div class="result-actions">${!isClassifier && result.review?.length ? '<button class="secondary" id="review-result">Javoblarni ko‘rish</button>' : ''}${!isClassifier && result.incorrect + result.unanswered > 0 ? '<button class="primary" id="retry-mistakes">Xatolarni qayta ishlash</button>' : ''}<button class="secondary" id="share-result">Natijani rasm qilish</button><button class="primary" id="retry-test">Qayta ishlash</button><button class="ghost" id="home">Bosh sahifa</button></div></section></main>`;
   document.querySelector('#review-result')?.addEventListener('click', () => showReviewItems(result.review || []));
   document.querySelector('#share-result')?.addEventListener('click', () => shareResultImage(result));
+  document.querySelector('#retry-mistakes')?.addEventListener('click', async () => {
+    loading('Xato savollar tayyorlanmoqda...');
+    try {
+      currentAttempt = await api<Attempt>(`/api/attempts/${result.attempt_id}/mistakes`, { method: 'POST' });
+      currentIndex = 0;
+      renderAttempt();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error));
+      showResult(result);
+    }
+  });
   document.querySelector('#retry-test')?.addEventListener('click', async () => {
     if (!currentAttempt) return; const tests = await api<TestItem[]>('/api/tests'); const test = tests.find(item => item.id === currentAttempt!.test_id); if (test) await startTest(test.id, test);
   });
