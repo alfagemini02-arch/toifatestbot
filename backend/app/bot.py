@@ -217,6 +217,14 @@ def limit_poll_text(value: str, limit: int) -> str:
     return f"{text[: max(0, limit - 3)].rstrip()}..."
 
 
+async def safe_callback_answer(callback: CallbackQuery, text: str, show_alert: bool = False) -> None:
+    """Eski callback Telegram tomonidan rad etilsa webhook'ni 500 bilan yiqitmaydi."""
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Callback javobi yuborilmadi: %s (%s)", text, exc)
+
+
 def active_group_or_none(chat_id: int, title: str | None = None) -> TelegramGroup | None:
     with SessionLocal() as db:
         group = db.scalar(select(TelegramGroup).where(TelegramGroup.chat_id == chat_id))
@@ -509,7 +517,7 @@ async def expire_start_vote(bot_obj: Bot, session_id: int, seconds: int) -> None
     if message_id:
         try:
             await bot_obj.edit_message_text(
-                f"⌛ <b>Quiz boshlanmadi</b>\n\nKerakli {required} ta ovozdan {count} tasi yig'ildi. Keyingi /quiz@{resolved_bot_username} buyrug'ini kutaman.",
+                f"⌛ <b>Quiz boshlanmadi</b>\n\nKerakli {required} ta ovozdan {count} tasi yig'ildi. Keyingi /start@{resolved_bot_username} buyrug'ini kutaman.",
                 chat_id=chat_id,
                 message_id=message_id,
             )
@@ -667,10 +675,9 @@ async def publish_bot_commands(bot_obj: Bot) -> None:
     try:
         await bot_obj.set_my_commands(
             [
-                BotCommand(command="start", description="Botni boshlash"),
-                BotCommand(command="quiz", description="Guruhda test boshlash"),
+                BotCommand(command="start", description="Botni yoki guruh testini boshlash"),
                 BotCommand(command="group_id", description="Guruh ID raqamini ko'rsatish"),
-                BotCommand(command="quiz_stop", description="Guruh quizini to'xtatish"),
+                BotCommand(command="stop", description="Guruh quizini to'xtatish"),
                 BotCommand(command="help", description="Yordam"),
             ]
         )
@@ -710,8 +717,8 @@ async def bot_group_membership(event: ChatMemberUpdated) -> None:
             await event.bot.send_message(
                 event.chat.id,
                 "Bot guruh quiz uchun ulandi.\n"
-                f"Test boshlash: /quiz@{resolved_bot_username}\n"
-                f"Testni to'xtatish: /quiz_stop@{resolved_bot_username}\n"
+                f"Test boshlash: /start@{resolved_bot_username}\n"
+                f"Testni to'xtatish: /stop@{resolved_bot_username}\n"
                 f"Guruh ID: /group_id@{resolved_bot_username}",
             )
         else:
@@ -1058,7 +1065,7 @@ async def run_broadcast(
         await progress.edit_text(f"✅ Yuborildi: {sent} ta\n❌ Yetib bormadi: {failed} ta")
 
 
-@router.message(addressed_group_command_is("quiz", "testlar", "guruh_test"))
+@router.message(addressed_group_command_is("start", "quiz", "testlar", "guruh_test"))
 async def group_quiz_menu(message: Message) -> None:
     if not is_group_chat(message):
         await message.answer("Bu buyruq faqat Telegram guruhlarida ishlaydi.")
@@ -1073,6 +1080,8 @@ async def group_quiz_menu(message: Message) -> None:
     admin_requested = await user_can_manage_group_quiz(message, message.from_user.id if message.from_user else None)
     force_start_session_id: int | None = None
     force_vote_message_id: int | None = None
+    active_status: str | None = None
+    tests: list[Test] = []
     with SessionLocal() as db:
         active_session = db.scalar(
             select(GroupQuizSession)
@@ -1082,24 +1091,33 @@ async def group_quiz_menu(message: Message) -> None:
             .limit(1)
         )
         if active_session:
-            if active_session.status == "pending_start" and admin_requested:
-                active_session.status = "starting"
+            if active_session.status in {"pending_start", "starting"} and admin_requested:
+                if active_session.status == "pending_start":
+                    active_session.status = "starting"
                 force_start_session_id = active_session.id
                 force_vote_message_id = active_session.start_vote_message_id
                 db.commit()
             else:
-                status_text = "boshlash uchun ovoz kutilmoqda" if active_session.status == "pending_start" else "quiz davom etmoqda"
-                await message.answer(f"Bu guruhda hozir {status_text}. Bir vaqtda faqat bitta test ishlaydi.")
-                return
+                active_status = active_session.status
         if force_start_session_id is None:
-            tests = list(
-                db.scalars(
-                    select(Test)
-                    .options(selectinload(Test.rules))
-                    .where(Test.is_active.is_(True), Test.test_mode == "exam")
-                    .order_by(Test.created_at.desc())
+            if active_status is None:
+                tests = list(
+                    db.scalars(
+                        select(Test)
+                        .options(selectinload(Test.rules))
+                        .where(Test.is_active.is_(True), Test.test_mode == "exam")
+                        .order_by(Test.created_at.desc())
+                    )
                 )
-            )
+    if active_status is not None:
+        status_text = {
+            "pending_start": "boshlash uchun ovoz kutilmoqda",
+            "starting": "quiz boshlanmoqda",
+            "active": "quiz davom etmoqda",
+            "stopping": "quiz yakunlanmoqda",
+        }.get(active_status, "boshqa test jarayoni mavjud")
+        await message.answer(f"Bu guruhda hozir {status_text}. Bir vaqtda faqat bitta test ishlaydi.")
+        return
     if force_start_session_id is not None:
         if force_vote_message_id:
             try:
@@ -1133,54 +1151,66 @@ async def group_id_command(message: Message) -> None:
 @router.callback_query(F.data.startswith("gquiz:start:"))
 async def group_quiz_start(callback: CallbackQuery) -> None:
     if not callback.message or not callback.from_user or not is_group_chat(callback.message):
-        await callback.answer("Bu amal faqat guruhda ishlaydi", show_alert=True)
+        await safe_callback_answer(callback, "Bu amal faqat guruhda ishlaydi", show_alert=True)
         return
     group = active_group_or_none(callback.message.chat.id, callback.message.chat.title)
     if not group:
-        await callback.answer("Bu guruhga ruxsat berilmagan", show_alert=True)
+        await safe_callback_answer(callback, "Bu guruhga ruxsat berilmagan", show_alert=True)
         return
     starts_immediately = await user_can_manage_group_quiz(callback.message, callback.from_user.id)
     try:
         test_id = int(callback.data.rsplit(":", 1)[1])
     except (TypeError, ValueError):
-        await callback.answer("Test ID noto'g'ri", show_alert=True)
+        await safe_callback_answer(callback, "Test ID noto'g'ri", show_alert=True)
         return
 
+    error_text: str | None = None
+    session_id: int | None = None
+    title = ""
+    required = 0
+    vote_seconds = 0
     with SessionLocal() as db:
         db.scalar(select(TelegramGroup).where(TelegramGroup.id == group.id).with_for_update())
         active_session = live_group_quiz_session(db, callback.message.chat.id)
         if active_session:
-            await callback.answer("Bu guruhda boshqa test jarayoni bor", show_alert=True)
-            return
-        test = load_group_quiz_test(db, test_id)
-        if not test:
-            await callback.answer("Test topilmadi yoki aktiv emas", show_alert=True)
-            return
-        status = "starting" if starts_immediately else "pending_start"
-        deadline = None if starts_immediately else utcnow() + timedelta(seconds=test.group_start_vote_seconds)
-        session = GroupQuizSession(
-            group_id=group.id,
-            test_id=test.id,
-            chat_id=callback.message.chat.id,
-            test_name_snapshot=test.name,
-            status=status,
-            question_seconds=test.group_question_seconds,
-            start_vote_required=test.group_start_vote_count,
-            start_vote_seconds=test.group_start_vote_seconds,
-            start_vote_deadline=deadline,
-            stop_vote_required=test.group_stop_vote_count,
-            stop_vote_seconds=test.group_stop_vote_seconds,
-            started_by_tg_id=callback.from_user.id,
-        )
-        db.add(session)
-        db.flush()
-        db.commit()
-        session_id = session.id
-        title = test.name
-        required = session.start_vote_required
-        vote_seconds = session.start_vote_seconds
+            error_text = "Bu guruhda boshqa test jarayoni bor"
+        else:
+            test = load_group_quiz_test(db, test_id)
+            if not test:
+                error_text = "Test topilmadi yoki aktiv emas"
+            else:
+                status = "starting" if starts_immediately else "pending_start"
+                deadline = None if starts_immediately else utcnow() + timedelta(seconds=test.group_start_vote_seconds)
+                session = GroupQuizSession(
+                    group_id=group.id,
+                    test_id=test.id,
+                    chat_id=callback.message.chat.id,
+                    test_name_snapshot=test.name,
+                    status=status,
+                    question_seconds=test.group_question_seconds,
+                    start_vote_required=test.group_start_vote_count,
+                    start_vote_seconds=test.group_start_vote_seconds,
+                    start_vote_deadline=deadline,
+                    stop_vote_required=test.group_stop_vote_count,
+                    stop_vote_seconds=test.group_stop_vote_seconds,
+                    started_by_tg_id=callback.from_user.id,
+                )
+                db.add(session)
+                db.flush()
+                db.commit()
+                session_id = session.id
+                title = test.name
+                required = session.start_vote_required
+                vote_seconds = session.start_vote_seconds
 
-    await callback.answer("Test tanlandi")
+    if error_text:
+        await safe_callback_answer(callback, error_text, show_alert=True)
+        return
+    if session_id is None:
+        await safe_callback_answer(callback, "Test sessiyasini yaratib bo'lmadi", show_alert=True)
+        return
+
+    await safe_callback_answer(callback, "Test tanlandi")
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001
@@ -1209,63 +1239,79 @@ async def group_quiz_start(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("gquiz:vote_start:"))
 async def group_quiz_start_vote(callback: CallbackQuery) -> None:
     if not callback.from_user or not callback.message or not is_group_chat(callback.message):
-        await callback.answer("Bu ovoz guruh uchun", show_alert=True)
+        await safe_callback_answer(callback, "Bu ovoz guruh uchun", show_alert=True)
         return
     try:
         session_id = int(callback.data.rsplit(":", 1)[1])
     except (TypeError, ValueError):
-        await callback.answer("Ovoz ma'lumoti noto'g'ri", show_alert=True)
+        await safe_callback_answer(callback, "Ovoz ma'lumoti noto'g'ri", show_alert=True)
         return
     should_start = False
+    outcome = "accepted"
+    count = 0
+    required = 0
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         deadline = normalized_utc(session.start_vote_deadline) if session else None
         if not session or session.chat_id != callback.message.chat.id or session.status != "pending_start" or not deadline or deadline <= utcnow():
-            await callback.answer("Ovoz berish vaqti tugagan", show_alert=True)
-            return
-        try:
-            db.add(
-                GroupQuizVote(
-                    session_id=session.id,
-                    vote_type="start",
-                    user_tg_id=callback.from_user.id,
-                    username=callback.from_user.username,
-                    full_name=callback.from_user.full_name,
+            outcome = "expired"
+        else:
+            try:
+                db.add(
+                    GroupQuizVote(
+                        session_id=session.id,
+                        vote_type="start",
+                        user_tg_id=callback.from_user.id,
+                        username=callback.from_user.username,
+                        full_name=callback.from_user.full_name,
+                    )
                 )
-            )
-            db.flush()
-        except IntegrityError:
-            db.rollback()
-            await callback.answer("Siz avval ovoz bergansiz")
-            return
-        count = db.scalar(select(func.count(GroupQuizVote.id)).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "start")) or 0
-        required = session.start_vote_required
-        if count >= required:
-            session.status = "starting"
-            should_start = True
-        db.commit()
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                outcome = "duplicate"
+            else:
+                count = db.scalar(select(func.count(GroupQuizVote.id)).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "start")) or 0
+                required = session.start_vote_required
+                if count >= required:
+                    session.status = "starting"
+                    should_start = True
+                db.commit()
+
+    if outcome == "expired":
+        await safe_callback_answer(callback, "Ovoz berish vaqti tugagan", show_alert=True)
+        return
+    if outcome == "duplicate":
+        await safe_callback_answer(callback, "Siz avval ovoz bergansiz")
+        return
     if should_start:
-        await callback.answer("Yetarli ovoz yig'ildi!")
+        await safe_callback_answer(callback, "Yetarli ovoz yig'ildi!")
         try:
             await callback.message.edit_text("✅ <b>Yetarli ovoz yig'ildi!</b>\n\nQuiz hozir boshlanadi... 🚀")
         except Exception:  # noqa: BLE001
             pass
         await prepare_group_quiz_session(callback.bot, session_id)
     else:
-        await callback.answer(f"Ovozingiz qabul qilindi: {count}/{required}")
+        await safe_callback_answer(callback, f"Ovozingiz qabul qilindi: {count}/{required}")
         try:
             await callback.message.edit_reply_markup(reply_markup=group_vote_keyboard(session_id, "start", count, required))
         except Exception:  # noqa: BLE001
             pass
 
 
-@router.message(addressed_group_command_is("quiz_stop", "quiz_cancel", "stop_quiz"))
+@router.message(addressed_group_command_is("stop", "quiz_stop", "quiz_cancel", "stop_quiz"))
 async def group_quiz_stop(message: Message) -> None:
     if not is_group_chat(message):
         return
     if not active_group_or_none(message.chat.id, message.chat.title):
         return
     stops_immediately = await user_can_manage_group_quiz(message, message.from_user.id if message.from_user else None)
+    action = "missing"
+    session_id: int | None = None
+    vote_message_id: int | None = None
+    required = 0
+    vote_seconds = 0
+    title = ""
     with SessionLocal() as db:
         session = db.scalar(
             select(GroupQuizSession)
@@ -1274,53 +1320,69 @@ async def group_quiz_stop(message: Message) -> None:
             .with_for_update()
             .limit(1)
         )
-        if not session:
-            await message.answer("Bu guruhda aktiv quiz yo'q.")
-            return
-        if session.status == "pending_start":
-            if not stops_immediately:
-                await message.answer("Quiz hali boshlanmagan; boshlash ovozi yakunlanishini kuting.")
-                return
-            vote_message_id = session.start_vote_message_id
-            db.delete(session)
-            db.commit()
-            if vote_message_id:
-                try:
-                    await message.bot.edit_message_text(
-                        "👑 <b>Admin boshlash ovozini bekor qildi.</b>",
-                        chat_id=message.chat.id,
-                        message_id=vote_message_id,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            await message.answer("👑 Admin boshlash ovozini bekor qildi.")
-            return
-        if session.status != "active":
-            await message.answer("Quiz hozir yakunlanmoqda.")
-            return
-        session_id = session.id
-        if stops_immediately:
-            session.status = "stopping"
-            session.finished_at = utcnow()
-            db.commit()
-        else:
-            current_deadline = normalized_utc(session.stop_vote_deadline)
-            if current_deadline and current_deadline > utcnow():
-                await message.answer("To'xtatish uchun ovoz berish allaqachon ochilgan. Yuqoridagi tugmani bosing.")
-                return
-            db.execute(delete(GroupQuizVote).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "stop"))
-            session.stop_vote_deadline = utcnow() + timedelta(seconds=session.stop_vote_seconds)
-            session.stop_vote_message_id = None
-            required = session.stop_vote_required
-            vote_seconds = session.stop_vote_seconds
-            title = session.test_name_snapshot
-            db.commit()
+        if session:
+            session_id = session.id
+            if session.status in {"pending_start", "starting"}:
+                if stops_immediately:
+                    vote_message_id = session.start_vote_message_id
+                    db.delete(session)
+                    db.commit()
+                    action = "cancel_start"
+                else:
+                    action = "waiting_start"
+            elif session.status == "active":
+                if stops_immediately:
+                    session.status = "stopping"
+                    session.finished_at = utcnow()
+                    db.commit()
+                    action = "stop_now"
+                else:
+                    current_deadline = normalized_utc(session.stop_vote_deadline)
+                    if current_deadline and current_deadline > utcnow():
+                        action = "vote_exists"
+                    else:
+                        db.execute(delete(GroupQuizVote).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "stop"))
+                        session.stop_vote_deadline = utcnow() + timedelta(seconds=session.stop_vote_seconds)
+                        session.stop_vote_message_id = None
+                        required = session.stop_vote_required
+                        vote_seconds = session.stop_vote_seconds
+                        title = session.test_name_snapshot
+                        db.commit()
+                        action = "create_vote"
+            else:
+                action = "finishing"
 
-    if stops_immediately:
+    if action == "missing":
+        await message.answer("Bu guruhda aktiv quiz yo'q.")
+        return
+    if action == "waiting_start":
+        await message.answer("Quiz hali boshlanmagan yoki hozir tayyorlanmoqda. Uni faqat guruh admini /stop bilan bekor qila oladi.")
+        return
+    if action == "cancel_start":
+        if vote_message_id:
+            try:
+                await message.bot.edit_message_text(
+                    "👑 <b>Admin test boshlanishini bekor qildi.</b>",
+                    chat_id=message.chat.id,
+                    message_id=vote_message_id,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        await message.answer("👑 Admin test boshlanishini bekor qildi. Endi /start orqali yangi test tanlash mumkin.")
+        return
+    if action == "finishing":
+        await message.answer("Quiz hozir yakunlanmoqda.")
+        return
+    if action == "vote_exists":
+        await message.answer("To'xtatish uchun ovoz berish allaqachon ochilgan. Yuqoridagi tugmani bosing.")
+        return
+    if action == "stop_now" and session_id is not None:
         await message.answer("👑 Guruh admini quizni darhol to'xtatdi.")
         await send_group_quiz_results(message.bot, session_id, stopped_early=True)
         return
 
+    if action != "create_vote" or session_id is None:
+        return
     vote_message = await message.answer(
         "🛑 <b>QUIZNI TO'XTATISH UCHUN OVOZ</b>\n\n"
         f"📘 Test: <b>{html.escape(title)}</b>\n"
@@ -1340,51 +1402,61 @@ async def group_quiz_stop(message: Message) -> None:
 @router.callback_query(F.data.startswith("gquiz:vote_stop:"))
 async def group_quiz_stop_vote(callback: CallbackQuery) -> None:
     if not callback.from_user or not callback.message or not is_group_chat(callback.message):
-        await callback.answer("Bu ovoz guruh uchun", show_alert=True)
+        await safe_callback_answer(callback, "Bu ovoz guruh uchun", show_alert=True)
         return
     try:
         session_id = int(callback.data.rsplit(":", 1)[1])
     except (TypeError, ValueError):
-        await callback.answer("Ovoz ma'lumoti noto'g'ri", show_alert=True)
+        await safe_callback_answer(callback, "Ovoz ma'lumoti noto'g'ri", show_alert=True)
         return
     should_stop = False
+    outcome = "accepted"
+    count = 0
+    required = 0
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         deadline = normalized_utc(session.stop_vote_deadline) if session else None
         if not session or session.chat_id != callback.message.chat.id or session.status != "active" or not deadline or deadline <= utcnow():
-            await callback.answer("Ovoz berish vaqti tugagan", show_alert=True)
-            return
-        try:
-            db.add(
-                GroupQuizVote(
-                    session_id=session.id,
-                    vote_type="stop",
-                    user_tg_id=callback.from_user.id,
-                    username=callback.from_user.username,
-                    full_name=callback.from_user.full_name,
+            outcome = "expired"
+        else:
+            try:
+                db.add(
+                    GroupQuizVote(
+                        session_id=session.id,
+                        vote_type="stop",
+                        user_tg_id=callback.from_user.id,
+                        username=callback.from_user.username,
+                        full_name=callback.from_user.full_name,
+                    )
                 )
-            )
-            db.flush()
-        except IntegrityError:
-            db.rollback()
-            await callback.answer("Siz avval ovoz bergansiz")
-            return
-        count = db.scalar(select(func.count(GroupQuizVote.id)).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "stop")) or 0
-        required = session.stop_vote_required
-        if count >= required:
-            session.status = "stopping"
-            session.finished_at = utcnow()
-            should_stop = True
-        db.commit()
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                outcome = "duplicate"
+            else:
+                count = db.scalar(select(func.count(GroupQuizVote.id)).where(GroupQuizVote.session_id == session.id, GroupQuizVote.vote_type == "stop")) or 0
+                required = session.stop_vote_required
+                if count >= required:
+                    session.status = "stopping"
+                    session.finished_at = utcnow()
+                    should_stop = True
+                db.commit()
+
+    if outcome == "expired":
+        await safe_callback_answer(callback, "Ovoz berish vaqti tugagan", show_alert=True)
+        return
+    if outcome == "duplicate":
+        await safe_callback_answer(callback, "Siz avval ovoz bergansiz")
+        return
     if should_stop:
-        await callback.answer("Quiz to'xtatiladi")
+        await safe_callback_answer(callback, "Quiz to'xtatiladi")
         try:
             await callback.message.edit_text("🛑 <b>Yetarli ovoz yig'ildi.</b>\n\nQuiz to'xtatildi, natijalar hisoblanmoqda... 🏆")
         except Exception:  # noqa: BLE001
             pass
         await send_group_quiz_results(callback.bot, session_id, stopped_early=True)
     else:
-        await callback.answer(f"Ovozingiz qabul qilindi: {count}/{required}")
+        await safe_callback_answer(callback, f"Ovozingiz qabul qilindi: {count}/{required}")
         try:
             await callback.message.edit_reply_markup(reply_markup=group_vote_keyboard(session_id, "stop", count, required))
         except Exception:  # noqa: BLE001
@@ -1458,6 +1530,7 @@ async def unknown_text(message: Message) -> None:
 
 async def recover_group_quizzes(bot_obj: Bot) -> None:
     recovery_actions: list[tuple[str, int, int]] = []
+    cancelled_start_chats: list[int] = []
     now = utcnow()
     with SessionLocal() as db:
         sessions = list(
@@ -1474,7 +1547,11 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
                 seconds = max(0, int((deadline - now).total_seconds())) if deadline else 0
                 recovery_actions.append(("start_vote", session.id, seconds))
             elif session.status == "starting":
-                recovery_actions.append(("prepare", session.id, 0))
+                # "starting" bir necha soniyalik o'tish holati. Server qayta
+                # ishga tushganda uni avtomatik davom ettirish guruhda kutilmagan
+                # quiz boshlanishiga olib keladi; xavfsiz yo'l — bekor qilish.
+                cancelled_start_chats.append(session.chat_id)
+                db.delete(session)
             elif session.status == "stopping":
                 recovery_actions.append(("finish", session.id, 0))
             elif session.status == "active":
@@ -1493,12 +1570,12 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
                 if stop_deadline:
                     stop_seconds = max(0, int((stop_deadline - now).total_seconds()))
                     recovery_actions.append(("stop_vote", session.id, stop_seconds))
+        if cancelled_start_chats:
+            db.commit()
 
     for action, session_id, seconds in recovery_actions:
         if action == "start_vote":
             spawn_background(expire_start_vote(bot_obj, session_id, seconds))
-        elif action == "prepare":
-            spawn_background(prepare_group_quiz_session(bot_obj, session_id))
         elif action == "finish":
             spawn_background(send_group_quiz_results(bot_obj, session_id, stopped_early=True))
         elif action == "send":
@@ -1507,6 +1584,16 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
             spawn_background(advance_group_quiz_later(bot_obj, session_id, seconds))
         elif action == "stop_vote":
             spawn_background(expire_stop_vote(bot_obj, session_id, seconds))
+    for chat_id in cancelled_start_chats:
+        spawn_background(
+            bot_obj.send_message(
+                chat_id,
+                "⚠️ Server qayta ishga tushgani uchun tugallanmagan test boshlanishi bekor qilindi. "
+                f"Yangi test uchun /start@{resolved_bot_username} ni bosing.",
+            )
+        )
+    if cancelled_start_chats:
+        logger.warning("%s ta qotib qolgan starting quiz sessiyasi bekor qilindi", len(cancelled_start_chats))
     if recovery_actions:
         logger.info("%s ta guruh quiz tiklash amali rejalashtirildi", len(recovery_actions))
 
