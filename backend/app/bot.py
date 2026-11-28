@@ -72,6 +72,7 @@ bot_username_confirmed = False
 background_tasks: set[asyncio.Task] = set()
 queued_update_ids: set[int] = set()
 telegram_chat_locks: dict[int, asyncio.Lock] = {}
+group_quiz_result_locks: dict[int, asyncio.Lock] = {}
 
 
 def spawn_background(coro) -> asyncio.Task:  # noqa: ANN001
@@ -804,7 +805,9 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
 
 
 async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
-    await asyncio.sleep(seconds + 3)
+    # Telegram poll yopilgach oxirgi poll_answer update kelishi uchun juda qisqa
+    # imkon beramiz, lekin foydalanuvchini natija uchun ortiqcha kuttirmaymiz.
+    await asyncio.sleep(seconds + 1)
     should_finish = False
     with SessionLocal() as db:
         session = db.scalar(
@@ -839,6 +842,13 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
 
 
 async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: bool = False) -> None:
+    """Bitta quiz natijasini taymer va admin bir paytda ikki marta yuborishidan saqlaydi."""
+    result_lock = group_quiz_result_locks.setdefault(session_id, asyncio.Lock())
+    async with result_lock:
+        await _send_group_quiz_results(bot_obj, session_id, stopped_early)
+
+
+async def _send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: bool = False) -> None:
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         if not session:
@@ -957,34 +967,16 @@ async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: 
     result_text = "\n".join(lines)
 
     delivery_error: Exception | None = None
-    result_delivered = False
     try:
-        if status_message_id:
-            try:
-                await bot_obj.edit_message_text(
-                    result_text,
-                    chat_id=chat_id,
-                    message_id=status_message_id,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
-                result_delivered = True
-            except TelegramBadRequest as exc:
-                if "message is not modified" in str(exc).casefold():
-                    result_delivered = True
-                else:
-                    logger.info("Eski quiz holati xabarini tahrirlab bo'lmadi, natija yangi xabar bilan yuboriladi: %s", exc)
-        if not result_delivered:
-            sent = await bot_obj.send_message(
-                chat_id,
-                result_text,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-            result_delivered = True
-            with SessionLocal() as db:
-                session = db.get(GroupQuizSession, session_id)
-                if session:
-                    session.status_message_id = sent.message_id
-                    db.commit()
+        # Natija eski holat xabarini almashtirmaydi. Guruh a'zolariga darhol
+        # bildirishnoma borishi va profil nomlari ko'k havola bo'lib ko'rinishi
+        # uchun har doim alohida yangi HTML xabar yuboriladi.
+        await bot_obj.send_message(
+            chat_id,
+            result_text,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
     except Exception as exc:  # noqa: BLE001
         delivery_error = exc
 
@@ -998,6 +990,20 @@ async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: 
         if result_attempt < 5:
             spawn_background(retry_group_quiz_results(bot_obj, session_id, min(60, 5 * result_attempt)))
         return
+
+    if status_message_id:
+        try:
+            await bot_obj.edit_message_text(
+                "✅ <b>Test yakunlandi.</b> Yakuniy natija quyidagi yangi xabarda chiqarildi.",
+                chat_id=chat_id,
+                message_id=status_message_id,
+                reply_markup=None,
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                logger.info("Quiz holati yakunlangan deb yangilanmadi: %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.info("Quiz holati yakunlangan deb yangilanmadi", exc_info=True)
 
     with SessionLocal() as db:
         db.execute(delete(GroupQuizSession).where(GroupQuizSession.id == session_id))
