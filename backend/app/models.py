@@ -55,6 +55,7 @@ class Question(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"), index=True, nullable=False)
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_key: Mapped[str | None] = mapped_column(String(64), index=True)
     question_type: Mapped[str] = mapped_column(String(40), default="multiple_choice", nullable=False)
     topic: Mapped[str | None] = mapped_column(String(255), index=True)
     difficulty: Mapped[str] = mapped_column(String(20), default="medium", index=True, nullable=False)
@@ -69,7 +70,10 @@ class Question(Base):
         order_by="Answer.position",
     )
 
-    __table_args__ = (Index("idx_question_source_text", "source_id", "question_text"),)
+    __table_args__ = (
+        Index("idx_question_source_text", "source_id", "question_text"),
+        Index("idx_question_source_normalized", "source_id", "normalized_key"),
+    )
 
 
 class Answer(Base):
@@ -153,9 +157,14 @@ class GroupQuizSession(Base):
     stop_vote_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     stop_vote_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_vote_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    status_message_id: Mapped[int | None] = mapped_column(BigInteger)
     started_by_tg_id: Mapped[int | None] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    result_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     group: Mapped[TelegramGroup | None] = relationship(back_populates="quiz_sessions")
     test: Mapped[Test | None] = relationship(back_populates="group_quiz_sessions")
@@ -166,6 +175,8 @@ class GroupQuizSession(Base):
     )
     answers: Mapped[list[GroupQuizAnswer]] = relationship(back_populates="session", cascade="all, delete-orphan")
     votes: Mapped[list[GroupQuizVote]] = relationship(back_populates="session", cascade="all, delete-orphan")
+
+    __table_args__ = (Index("idx_group_quiz_chat_status", "chat_id", "status"),)
 
 
 class GroupQuizQuestion(Base):
@@ -181,6 +192,8 @@ class GroupQuizQuestion(Base):
     poll_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
 
     session: Mapped[GroupQuizSession] = relationship(back_populates="questions")
     answers: Mapped[list[GroupQuizAnswer]] = relationship(back_populates="quiz_question", cascade="all, delete-orphan")
@@ -266,6 +279,7 @@ class TestAttemptStat(Base):
     __tablename__ = "test_attempt_stats"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
     test_id: Mapped[int | None] = mapped_column(ForeignKey("tests.id", ondelete="SET NULL"), index=True)
     test_name_snapshot: Mapped[str] = mapped_column(String(255), nullable=False)
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
@@ -273,6 +287,21 @@ class TestAttemptStat(Base):
     correct_count: Mapped[int] = mapped_column(Integer, nullable=False)
     percentage: Mapped[int] = mapped_column(Integer, nullable=False)
     spent_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    __table_args__ = (Index("idx_attempt_stat_user_finished", "user_id", "finished_at"),)
+
+
+class TelegramUpdateReceipt(Base):
+    __tablename__ = "telegram_update_receipts"
+
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class DailyTestStat(Base):

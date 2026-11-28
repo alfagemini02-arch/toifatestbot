@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -31,12 +31,12 @@ from aiogram.types import (
     Update,
     WebAppInfo,
 )
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import case, delete, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from .config import get_settings
-from .database import SessionLocal
+from .database import SessionLocal, engine
 from .models import (
     Broadcast,
     Answer,
@@ -47,13 +47,14 @@ from .models import (
     GroupQuizVote,
     Question,
     TelegramGroup,
+    TelegramUpdateReceipt,
     Test,
     TestRule,
     User,
     utcnow,
 )
 from .security import create_webapp_login_token
-from .services import admin_dashboard_stats
+from .services import admin_dashboard_stats, user_stats
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -69,6 +70,8 @@ router = Router()
 resolved_bot_username = settings.bot_username.lstrip("@").casefold()
 bot_username_confirmed = False
 background_tasks: set[asyncio.Task] = set()
+queued_update_ids: set[int] = set()
+telegram_chat_locks: dict[int, asyncio.Lock] = {}
 
 
 def spawn_background(coro) -> asyncio.Task:  # noqa: ANN001
@@ -86,6 +89,132 @@ def _background_done(task: asyncio.Task) -> None:
         task.result()
     except Exception:  # noqa: BLE001
         logger.exception("Telegram fon vazifasida xatolik")
+
+
+def _store_telegram_update(update_data: dict) -> tuple[int | None, bool]:
+    update_id = update_data.get("update_id")
+    if not isinstance(update_id, int):
+        return None, True
+    with SessionLocal() as db:
+        receipt = db.get(TelegramUpdateReceipt, update_id)
+        if receipt:
+            if receipt.status == "failed":
+                receipt.status = "pending"
+                receipt.last_error = None
+                db.commit()
+                return update_id, True
+            return update_id, receipt.status == "pending"
+        db.add(TelegramUpdateReceipt(update_id=update_id, payload=update_data, status="pending"))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            receipt = db.get(TelegramUpdateReceipt, update_id)
+            return update_id, bool(receipt and receipt.status == "pending")
+    return update_id, True
+
+
+async def queue_telegram_update(update_data: dict) -> None:
+    update_id, should_process = await asyncio.to_thread(_store_telegram_update, update_data)
+    if update_id is None:
+        spawn_background(process_update(update_data))
+        return
+    if should_process and update_id not in queued_update_ids:
+        queued_update_ids.add(update_id)
+        spawn_background(process_stored_update(update_id))
+
+
+async def process_stored_update(update_id: int) -> None:
+    try:
+        with SessionLocal() as db:
+            receipt = db.scalar(select(TelegramUpdateReceipt).where(TelegramUpdateReceipt.update_id == update_id).with_for_update())
+            if not receipt or receipt.status in {"done", "processing"}:
+                return
+            receipt.status = "processing"
+            receipt.attempts += 1
+            receipt.last_error = None
+            payload = receipt.payload
+            attempt = receipt.attempts
+            db.commit()
+        try:
+            message_data = payload.get("message") or payload.get("callback_query", {}).get("message") or payload.get("my_chat_member")
+            chat_data = message_data.get("chat") if isinstance(message_data, dict) else None
+            chat_id = chat_data.get("id") if isinstance(chat_data, dict) else None
+            if isinstance(chat_id, int):
+                lock = telegram_chat_locks.setdefault(chat_id, asyncio.Lock())
+                async with lock:
+                    await process_update(payload)
+            else:
+                await process_update(payload)
+        except asyncio.CancelledError:
+            with SessionLocal() as db:
+                receipt = db.get(TelegramUpdateReceipt, update_id)
+                if receipt and receipt.status == "processing":
+                    receipt.status = "pending"
+                    db.commit()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Telegram update %s bajarilmadi", update_id)
+            with SessionLocal() as db:
+                receipt = db.get(TelegramUpdateReceipt, update_id)
+                if receipt:
+                    receipt.status = "pending" if attempt < 5 else "failed"
+                    receipt.last_error = str(exc)[:2000]
+                    db.commit()
+            if attempt < 5:
+                await asyncio.sleep(min(60, 2**attempt))
+                await process_stored_update(update_id)
+            return
+        with SessionLocal() as db:
+            receipt = db.get(TelegramUpdateReceipt, update_id)
+            if receipt:
+                receipt.status = "done"
+                receipt.processed_at = utcnow()
+                receipt.last_error = None
+                db.commit()
+    finally:
+        queued_update_ids.discard(update_id)
+
+
+async def recover_telegram_updates() -> None:
+    stale_before = utcnow() - timedelta(minutes=5)
+    with SessionLocal() as db:
+        update_ids = list(
+            db.scalars(
+                select(TelegramUpdateReceipt.update_id)
+                .where(
+                    or_(
+                        TelegramUpdateReceipt.status == "pending",
+                        (
+                            (TelegramUpdateReceipt.status == "processing")
+                            & (TelegramUpdateReceipt.updated_at < stale_before)
+                        ),
+                    )
+                )
+                .order_by(TelegramUpdateReceipt.update_id)
+                .limit(500)
+            )
+        )
+        if update_ids:
+            db.execute(
+                TelegramUpdateReceipt.__table__.update()
+                .where(
+                    TelegramUpdateReceipt.update_id.in_(update_ids),
+                    or_(
+                        TelegramUpdateReceipt.status == "pending",
+                        (
+                            (TelegramUpdateReceipt.status == "processing")
+                            & (TelegramUpdateReceipt.updated_at < stale_before)
+                        ),
+                    ),
+                )
+                .values(status="pending")
+            )
+            db.commit()
+    for update_id in update_ids:
+        if update_id not in queued_update_ids:
+            queued_update_ids.add(update_id)
+            spawn_background(process_stored_update(update_id))
 
 
 class Registration(StatesGroup):
@@ -268,6 +397,64 @@ def group_vote_keyboard(session_id: int, vote_type: str, count: int, required: i
     )
 
 
+def group_quiz_status_keyboard(session_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Holatni yangilash", callback_data=f"gquiz:status:{session_id}")],
+            [InlineKeyboardButton(text="🛑 Admin: to'xtatish", callback_data=f"gquiz:admin_stop:{session_id}")],
+        ]
+    )
+
+
+async def update_group_quiz_status(bot_obj: Bot, session_id: int) -> None:
+    with SessionLocal() as db:
+        session = db.get(GroupQuizSession, session_id)
+        if not session:
+            return
+        chat_id = session.chat_id
+        message_id = session.status_message_id
+        title = session.test_name_snapshot
+        status = session.status
+        current = min(session.current_index + 1, session.total_questions) if session.total_questions else 0
+        total = session.total_questions
+        last_error = session.last_error
+        if status == "pending_start":
+            votes = db.scalar(
+                select(func.count(GroupQuizVote.id)).where(
+                    GroupQuizVote.session_id == session.id,
+                    GroupQuizVote.vote_type == "start",
+                )
+            ) or 0
+            detail = f"Boshlash ovozi: <b>{votes}/{session.start_vote_required}</b>"
+        elif status == "starting":
+            detail = "Savollar tayyorlanmoqda..."
+        elif status == "active":
+            detail = f"Joriy savol: <b>{current}/{total}</b>"
+        else:
+            detail = "Natijalar hisoblanmoqda..."
+        if last_error:
+            detail += "\n⚠️ Oxirgi amal bajarilmadi, avtomatik qayta urinilmoqda."
+        text_value = f"📊 <b>{html.escape(title)}</b>\n\n{detail}"
+        markup = group_quiz_status_keyboard(session.id) if status in GROUP_QUIZ_LIVE_STATUSES else None
+
+    if message_id:
+        try:
+            await bot_obj.edit_message_text(text_value, chat_id=chat_id, message_id=message_id, reply_markup=markup)
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).casefold():
+                return
+            logger.info("Quiz holati xabarini yangilab bo'lmadi, yangi xabar yuboriladi: %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.info("Quiz holati xabarini yangilab bo'lmadi, yangi xabar yuboriladi", exc_info=True)
+    sent = await bot_obj.send_message(chat_id, text_value, reply_markup=markup)
+    with SessionLocal() as db:
+        session = db.get(GroupQuizSession, session_id)
+        if session:
+            session.status_message_id = sent.message_id
+            db.commit()
+
+
 def live_group_quiz_session(db, chat_id: int) -> GroupQuizSession | None:  # noqa: ANN001
     return db.scalar(
         select(GroupQuizSession)
@@ -353,23 +540,67 @@ def load_group_quiz_test(db, test_id: int) -> Test | None:  # noqa: ANN001
     )
 
 
+def build_group_quiz_snapshots(test_id: int) -> tuple[bool, list[tuple[int, str, list[dict[str, object]], int]]]:
+    snapshots: list[tuple[int, str, list[dict[str, object]], int]] = []
+    with SessionLocal() as db:
+        test = load_group_quiz_test(db, test_id)
+        if not test:
+            return False, snapshots
+        selected_questions: list[Question] = []
+        for rule in test.rules:
+            has_correct = exists(
+                select(Answer.id).where(Answer.question_id == Question.id, Answer.is_correct.is_(True))
+            )
+            has_incorrect = exists(
+                select(Answer.id).where(Answer.question_id == Question.id, Answer.is_correct.is_(False))
+            )
+            questions = list(
+                db.scalars(
+                    select(Question)
+                    .options(selectinload(Question.answers))
+                    .where(Question.source_id == rule.source_id, has_correct, has_incorrect)
+                    .order_by(func.random())
+                    .limit(rule.question_count)
+                ).unique()
+            )
+            selected_questions.extend(questions)
+        random.shuffle(selected_questions)
+        for question in selected_questions:
+            try:
+                snapshot, correct_option_id = make_group_quiz_snapshot(question)
+            except ValueError:
+                continue
+            snapshots.append((question.id, question.question_text, snapshot, correct_option_id))
+    return True, snapshots
+
+
 async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
     should_finish = False
     with SessionLocal() as db:
         session = db.scalar(
             select(GroupQuizSession)
-            .options(selectinload(GroupQuizSession.questions))
             .where(GroupQuizSession.id == session_id, GroupQuizSession.status == "active")
+            .with_for_update()
         )
         if not session:
             return
-        question = next((item for item in session.questions if item.order_index == session.current_index + 1), None)
+        expected_index = session.current_index
+        question = db.scalar(
+            select(GroupQuizQuestion).where(
+                GroupQuizQuestion.session_id == session.id,
+                GroupQuizQuestion.order_index == expected_index + 1,
+            )
+        )
         if not question:
             session.status = "stopping"
             session.finished_at = utcnow()
             db.commit()
             should_finish = True
+        elif question.message_id or question.last_error == "sending":
+            return
         else:
+            question.delivery_attempts += 1
+            question.last_error = "sending"
             question_id = question.id
             chat_id = session.chat_id
             seconds = session.question_seconds
@@ -379,6 +610,7 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
             question_text = question.question_text_snapshot
             options = [str(answer["text"]) for answer in question.answers_snapshot]
             correct_option_id = question.correct_option_id
+            db.commit()
 
     if should_finish:
         await send_group_quiz_results(bot_obj, session_id)
@@ -403,19 +635,67 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
             open_period=seconds,
             explanation=limit_poll_text(title, 200),
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.exception("Guruh quiz savoli yuborilmadi")
-        spawn_background(advance_group_quiz_later(bot_obj, session_id, 1))
+        with SessionLocal() as db:
+            question_row = db.get(GroupQuizQuestion, question_id)
+            session = db.get(GroupQuizSession, session_id)
+            if question_row:
+                question_row.last_error = str(exc)[:2000]
+                attempts = question_row.delivery_attempts
+            else:
+                attempts = 3
+            if session:
+                session.last_error = str(exc)[:2000]
+            db.commit()
+        if attempts < 3:
+            spawn_background(retry_group_quiz_question(bot_obj, session_id, expected_index, min(30, 5 * attempts)))
+        try:
+            await update_group_quiz_status(bot_obj, session_id)
+        except Exception:  # noqa: BLE001
+            logger.info("Quiz xatosi holat xabariga yozilmadi", exc_info=True)
         return
 
+    accepted_delivery = False
     with SessionLocal() as db:
-        question_row = db.scalar(select(GroupQuizQuestion).where(GroupQuizQuestion.id == question_id))
-        if question_row:
+        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
+        question_row = db.get(GroupQuizQuestion, question_id)
+        if session and session.status == "active" and session.current_index == expected_index and question_row:
             question_row.poll_id = poll_message.poll.id if poll_message.poll else None
             question_row.message_id = poll_message.message_id
             question_row.sent_at = utcnow()
+            question_row.last_error = None
+            session.last_error = None
             db.commit()
-    spawn_background(advance_group_quiz_later(bot_obj, session_id, seconds))
+            accepted_delivery = True
+    if not accepted_delivery:
+        try:
+            await bot_obj.stop_poll(chat_id, poll_message.message_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    await update_group_quiz_status(bot_obj, session_id)
+    spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, seconds))
+
+
+async def retry_group_quiz_question(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
+    await asyncio.sleep(seconds)
+    with SessionLocal() as db:
+        session = db.get(GroupQuizSession, session_id)
+        if not session or session.status != "active" or session.current_index != expected_index:
+            return
+        question = db.scalar(
+            select(GroupQuizQuestion).where(
+                GroupQuizQuestion.session_id == session_id,
+                GroupQuizQuestion.order_index == expected_index + 1,
+            )
+        )
+        if not question or question.message_id:
+            return
+        question.last_error = None
+        session.last_error = None
+        db.commit()
+    await send_group_quiz_question(bot_obj, session_id)
 
 
 async def prepare_group_quiz_session(bot_obj: Bot, session_id: int) -> bool:
@@ -423,78 +703,48 @@ async def prepare_group_quiz_session(bot_obj: Bot, session_id: int) -> bool:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         if not session or session.status != "starting":
             return False
-        test = load_group_quiz_test(db, session.test_id or 0)
-        if not test:
-            chat_id = session.chat_id
-            db.delete(session)
-            db.commit()
-            await bot_obj.send_message(chat_id, "Test topilmadi yoki endi faol emas.")
+        test_id = session.test_id or 0
+        chat_id = session.chat_id
+
+    test_found, snapshots = await asyncio.to_thread(build_group_quiz_snapshots, test_id)
+
+    if not snapshots:
+        with SessionLocal() as db:
+            session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
+            if session and session.status == "starting":
+                db.delete(session)
+                db.commit()
+        message = "Test topilmadi yoki endi faol emas." if not test_found else "Telegram quiz uchun yaroqli savol topilmadi."
+        await bot_obj.send_message(chat_id, message)
+        return False
+
+    with SessionLocal() as db:
+        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
+        if not session or session.status != "starting":
             return False
-
-        selected_questions: list[Question] = []
-        for rule in test.rules:
-            has_correct = exists(
-                select(Answer.id).where(Answer.question_id == Question.id, Answer.is_correct.is_(True))
-            )
-            has_incorrect = exists(
-                select(Answer.id).where(Answer.question_id == Question.id, Answer.is_correct.is_(False))
-            )
-            questions = list(
-                db.scalars(
-                    select(Question)
-                    .options(selectinload(Question.answers))
-                    .where(Question.source_id == rule.source_id, has_correct, has_incorrect)
-                    .order_by(func.random())
-                    .limit(rule.question_count)
-                ).unique()
-            )
-            selected_questions.extend(questions)
-        random.shuffle(selected_questions)
-
-        valid_count = 0
-        for question in selected_questions:
-            try:
-                snapshot, correct_option_id = make_group_quiz_snapshot(question)
-            except ValueError:
-                continue
-            valid_count += 1
+        db.execute(delete(GroupQuizQuestion).where(GroupQuizQuestion.session_id == session.id))
+        for order_index, (question_id, question_text, snapshot, correct_option_id) in enumerate(snapshots, start=1):
             db.add(
                 GroupQuizQuestion(
                     session_id=session.id,
-                    question_id=question.id,
-                    order_index=valid_count,
-                    question_text_snapshot=question.question_text,
+                    question_id=question_id,
+                    order_index=order_index,
+                    question_text_snapshot=question_text,
                     answers_snapshot=snapshot,
                     correct_option_id=correct_option_id,
                 )
             )
-
-        if valid_count == 0:
-            chat_id = session.chat_id
-            db.delete(session)
-            db.commit()
-            await bot_obj.send_message(chat_id, "Telegram quiz uchun yaroqli savol topilmadi.")
-            return False
-
+        valid_count = len(snapshots)
         session.total_questions = valid_count
         session.current_index = 0
         session.status = "active"
         session.started_at = utcnow()
         session.start_vote_deadline = None
         session.start_vote_message_id = None
+        session.last_error = None
         db.commit()
-        chat_id = session.chat_id
-        title = session.test_name_snapshot
-        seconds = session.question_seconds
 
-    await bot_obj.send_message(
-        chat_id,
-        "🚀 <b>QUIZ BOSHLANDI!</b>\n\n"
-        f"📘 <b>{html.escape(title)}</b>\n"
-        f"📝 Savollar: <b>{valid_count} ta</b>\n"
-        f"⏱ Har savol: <b>{seconds} soniya</b>\n\n"
-        "Javoblar shaxsiy hisoblanadi. Yakunda tezlik va to'g'ri javoblar bo'yicha reyting chiqadi. 🏆",
-    )
+    await update_group_quiz_status(bot_obj, session_id)
     await send_group_quiz_question(bot_obj, session_id)
     return True
 
@@ -553,69 +803,117 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
             logger.exception("To'xtatish ovozi yakun xabari yangilanmadi")
 
 
-async def advance_group_quiz_later(bot_obj: Bot, session_id: int, seconds: int) -> None:
+async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
     await asyncio.sleep(seconds + 3)
+    should_finish = False
     with SessionLocal() as db:
-        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id, GroupQuizSession.status == "active"))
-        if not session:
+        session = db.scalar(
+            select(GroupQuizSession)
+            .where(GroupQuizSession.id == session_id, GroupQuizSession.status == "active")
+            .with_for_update()
+        )
+        if not session or session.current_index != expected_index:
+            return
+        delivered = db.scalar(
+            select(GroupQuizQuestion.id).where(
+                GroupQuizQuestion.session_id == session_id,
+                GroupQuizQuestion.order_index == expected_index + 1,
+                GroupQuizQuestion.message_id.is_not(None),
+            )
+        )
+        if not delivered:
             return
         next_index = session.current_index + 1
         if next_index >= session.total_questions:
             session.status = "stopping"
             session.finished_at = utcnow()
             db.commit()
-            await send_group_quiz_results(bot_obj, session_id)
-            return
-        session.current_index = next_index
-        db.commit()
+            should_finish = True
+        else:
+            session.current_index = next_index
+            db.commit()
+    if should_finish:
+        await send_group_quiz_results(bot_obj, session_id)
+        return
     await send_group_quiz_question(bot_obj, session_id)
 
 
 async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: bool = False) -> None:
     with SessionLocal() as db:
-        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id))
+        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         if not session:
             return
+        session.status = "stopping"
+        session.result_attempts += 1
+        result_attempt = session.result_attempts
         last_poll = db.scalar(
             select(GroupQuizQuestion)
             .where(GroupQuizQuestion.session_id == session_id, GroupQuizQuestion.message_id.is_not(None))
             .order_by(GroupQuizQuestion.order_index.desc())
             .limit(1)
         )
-        answer_rows = db.execute(
-            select(GroupQuizAnswer, GroupQuizQuestion.sent_at)
-            .join(GroupQuizQuestion, GroupQuizQuestion.id == GroupQuizAnswer.quiz_question_id)
-            .where(GroupQuizAnswer.session_id == session_id)
-        ).all()
-        scores: dict[int, dict[str, object]] = {}
-        for answer, sent_at in answer_rows:
-            item = scores.setdefault(
-                answer.user_tg_id,
-                {
-                    "user_id": answer.user_tg_id,
-                    "username": answer.username,
-                    "name": answer.full_name,
-                    "correct": 0,
-                    "answered": 0,
-                    "seconds": 0,
-                },
+        if session.result_snapshot:
+            snapshot = session.result_snapshot
+            leaderboard = list(snapshot.get("leaderboard") or [])
+            participant_count = int(snapshot.get("participant_count") or len(leaderboard))
+            stopped_early = bool(snapshot.get("stopped_early"))
+        else:
+            if engine.dialect.name == "postgresql":
+                time_total = func.coalesce(
+                    func.sum(func.extract("epoch", GroupQuizAnswer.answered_at - GroupQuizQuestion.sent_at)),
+                    0,
+                )
+            else:
+                time_total = func.count(GroupQuizAnswer.id) * 0
+            correct_total = func.sum(case((GroupQuizAnswer.is_correct.is_(True), 1), else_=0))
+            answered_total = func.count(GroupQuizAnswer.id)
+            participant_count = int(
+                db.scalar(
+                    select(func.count(func.distinct(GroupQuizAnswer.user_tg_id))).where(
+                        GroupQuizAnswer.session_id == session_id
+                    )
+                )
+                or 0
             )
-            item["answered"] = int(item["answered"]) + 1
-            if answer.is_correct:
-                item["correct"] = int(item["correct"]) + 1
-            sent = normalized_utc(sent_at)
-            answered = normalized_utc(answer.answered_at)
-            if sent and answered:
-                item["seconds"] = int(item["seconds"]) + max(0, int((answered - sent).total_seconds()))
-        leaderboard = sorted(
-            scores.values(),
-            key=lambda row: (-int(row["correct"]), int(row["seconds"]), -int(row["answered"]), str(row["name"] or "")),
-        )
+            score_rows = db.execute(
+                select(
+                    GroupQuizAnswer.user_tg_id,
+                    func.max(GroupQuizAnswer.username),
+                    func.max(GroupQuizAnswer.full_name),
+                    correct_total,
+                    answered_total,
+                    time_total,
+                )
+                .join(GroupQuizQuestion, GroupQuizQuestion.id == GroupQuizAnswer.quiz_question_id)
+                .where(GroupQuizAnswer.session_id == session_id)
+                .group_by(GroupQuizAnswer.user_tg_id)
+                .order_by(correct_total.desc(), time_total.asc(), answered_total.desc())
+                .limit(25)
+            ).all()
+            leaderboard = [
+                {
+                    "user_id": row[0],
+                    "username": row[1],
+                    "name": row[2],
+                    "correct": int(row[3] or 0),
+                    "answered": int(row[4] or 0),
+                    "seconds": max(0, int(row[5] or 0)),
+                }
+                for row in score_rows
+            ]
+            snapshot = {
+                "leaderboard": leaderboard,
+                "participant_count": participant_count,
+                "stopped_early": stopped_early,
+            }
+            session.result_snapshot = snapshot
         chat_id = session.chat_id
         title = session.test_name_snapshot
         total_questions = session.total_questions
         stop_vote_message_id = session.stop_vote_message_id
+        status_message_id = session.status_message_id
         last_poll_message_id = last_poll.message_id if last_poll else None
+        db.commit()
 
     if stop_vote_message_id:
         try:
@@ -633,42 +931,82 @@ async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: 
         except Exception:  # noqa: BLE001
             pass
 
+    lines = [
+        "🏁✨ <b>QUIZ YAKUNLANDI!</b> ✨🏁",
+        f"📘 <b>{html.escape(title)}</b>",
+        "🛑 Test muddatidan oldin to'xtatildi." if stopped_early else "✅ Barcha savollar yakunlandi.",
+    ]
+    if not leaderboard:
+        lines.extend(["", "Hech kim javob bermadi."])
+    else:
+        lines.extend(["", "🏆 <b>YAKUNIY LEADERBOARD</b> 🏆", "📝 ishlangan/jami · ✅ to'g'ri · ⏱ vaqt", ""])
+        medals = ["🥇", "🥈", "🥉"]
+        for index, row in enumerate(leaderboard[:25], start=1):
+            medal = medals[index - 1] if index <= 3 else f"{index}."
+            seconds_total = int(row["seconds"])
+            time_text = f"{seconds_total // 60}:{seconds_total % 60:02d}"
+            username = row["username"] if isinstance(row["username"], str) else None
+            full_name = row["name"] if isinstance(row["name"], str) else None
+            person = profile_link(int(row["user_id"]), username, full_name, max_length=16)
+            lines.append(
+                f"{medal} {person} · 📝{row['answered']}/{total_questions} · "
+                f"✅{row['correct']} · ⏱{time_text}"
+            )
+        if participant_count > 25:
+            lines.append(f"\n👥 Yana {participant_count - 25} ta ishtirokchi")
+    result_text = "\n".join(lines)
+
+    delivery_error: Exception | None = None
+    result_delivered = False
     try:
-        if not leaderboard:
-            await bot_obj.send_message(chat_id, f"🏁 <b>{html.escape(title)}</b> yakunlandi.\n\nHech kim javob bermadi.")
-        else:
-            lines = [
-                "🏁✨ <b>QUIZ YAKUNLANDI!</b> ✨🏁",
-                f"📘 <b>{html.escape(title)}</b>",
-                "🛑 Test ovoz bilan to'xtatildi." if stopped_early else "✅ Barcha savollar yakunlandi.",
-                "",
-                "🏆 <b>YAKUNIY LEADERBOARD</b> 🏆",
-                "📝 ishlangan/jami · ✅ to'g'ri · ⏱ vaqt",
-                "",
-            ]
-            medals = ["🥇", "🥈", "🥉"]
-            for index, row in enumerate(leaderboard[:25], start=1):
-                medal = medals[index - 1] if index <= 3 else f"{index}."
-                seconds_total = int(row["seconds"])
-                time_text = f"{seconds_total // 60}:{seconds_total % 60:02d}"
-                username = row["username"] if isinstance(row["username"], str) else None
-                full_name = row["name"] if isinstance(row["name"], str) else None
-                person = profile_link(int(row["user_id"]), username, full_name, max_length=16)
-                lines.append(
-                    f"{medal} {person} · 📝{row['answered']}/{total_questions} · "
-                    f"✅{row['correct']} · ⏱{time_text}"
+        if status_message_id:
+            try:
+                await bot_obj.edit_message_text(
+                    result_text,
+                    chat_id=chat_id,
+                    message_id=status_message_id,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-            if len(leaderboard) > 25:
-                lines.append(f"\n👥 Yana {len(leaderboard) - 25} ta ishtirokchi")
-            await bot_obj.send_message(
+                result_delivered = True
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).casefold():
+                    result_delivered = True
+                else:
+                    logger.info("Eski quiz holati xabarini tahrirlab bo'lmadi, natija yangi xabar bilan yuboriladi: %s", exc)
+        if not result_delivered:
+            sent = await bot_obj.send_message(
                 chat_id,
-                "\n".join(lines),
+                result_text,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-    finally:
+            result_delivered = True
+            with SessionLocal() as db:
+                session = db.get(GroupQuizSession, session_id)
+                if session:
+                    session.status_message_id = sent.message_id
+                    db.commit()
+    except Exception as exc:  # noqa: BLE001
+        delivery_error = exc
+
+    if delivery_error:
+        logger.error("Guruh quiz natijasi yuborilmadi: %s", delivery_error)
         with SessionLocal() as db:
-            db.execute(delete(GroupQuizSession).where(GroupQuizSession.id == session_id))
-            db.commit()
+            session = db.get(GroupQuizSession, session_id)
+            if session:
+                session.last_error = str(delivery_error)[:2000]
+                db.commit()
+        if result_attempt < 5:
+            spawn_background(retry_group_quiz_results(bot_obj, session_id, min(60, 5 * result_attempt)))
+        return
+
+    with SessionLocal() as db:
+        db.execute(delete(GroupQuizSession).where(GroupQuizSession.id == session_id))
+        db.commit()
+
+
+async def retry_group_quiz_results(bot_obj: Bot, session_id: int, seconds: int) -> None:
+    await asyncio.sleep(seconds)
+    await send_group_quiz_results(bot_obj, session_id)
 
 
 async def publish_bot_commands(bot_obj: Bot) -> None:
@@ -804,14 +1142,17 @@ async def personal_stats(message: Message) -> None:
     await set_user_menu_button(message)
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.telegram_id == message.from_user.id))
-        if not user:
-            await message.answer("Avval /start orqali ro'yxatdan o'ting.")
-            return
-        await message.answer(
-            "📊 <b>Statistika</b>\n\n"
-            "Shaxsiy test tarixi bazada saqlanmaydi. Har bir test yakunida natijangiz ekranda ko'rsatiladi.\n\n"
-            "Umumiy anonim statistika faqat admin panel uchun yuritiladi."
-        )
+        stats = user_stats(db, user) if user else None
+    if not stats:
+        await message.answer("Avval /start orqali ro'yxatdan o'ting.")
+        return
+    await message.answer(
+        "📊 <b>Statistika</b>\n\n"
+        f"✅ Yakunlangan testlar: <b>{stats['count']} ta</b>\n"
+        f"📈 O'rtacha natija: <b>{stats['average']}%</b>\n"
+        f"🏆 Eng yaxshi natija: <b>{stats['best_percentage']}%</b>\n"
+        f"📅 Bugun: <b>{stats['today']} ta</b>"
+    )
 
 
 @router.message(button_is("Xatolik haqida xabar"), F.chat.type == "private")
@@ -832,43 +1173,53 @@ async def report_begin(message: Message, state: FSMContext) -> None:
 
 @router.message(ReportState.waiting_report, F.chat.type == "private")
 async def report_receive(message: Message, state: FSMContext) -> None:
+    user_details: tuple[str, int, str] | None = None
+    report_id: int | None = None
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.telegram_id == message.from_user.id))
-        if not user:
-            await state.clear()
-            await message.answer("Foydalanuvchi topilmadi. /start ni bosing.")
-            return
-        text = message.caption or message.text or "Media fayl yuborildi"
-        report = ErrorReport(user_id=user.id, message_text=text, telegram_msg_id=message.message_id)
-        db.add(report)
-        db.commit()
-        db.refresh(report)
+        if user:
+            text = message.caption or message.text or "Media fayl yuborildi"
+            report = ErrorReport(user_id=user.id, message_text=text, telegram_msg_id=message.message_id)
+            db.add(report)
+            db.commit()
+            db.refresh(report)
+            report_id = report.id
+            user_details = (user.full_name, user.telegram_id, user.phone)
 
-        admin_msg_ids: list[int] = []
-        for admin_id in settings.admin_id_set:
-            try:
-                header = await message.bot.send_message(
-                    admin_id,
-                    "🚨 <b>XATOLIK ANIQLANDI!</b>\n\n"
-                    f"👤 Foydalanuvchi: {html.escape(user.full_name)}\n"
-                    f"🆔 ID: <code>{user.telegram_id}</code>\n"
-                    f"📱 Tel: {html.escape(user.phone)}\n"
-                    f"🕐 Vaqt: {datetime.now(TASHKENT).strftime('%d.%m.%Y %H:%M')}",
-                )
-                copied = await message.bot.copy_message(
-                    chat_id=admin_id,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    reply_to_message_id=header.message_id,
-                    reply_markup=InlineKeyboardMarkup(
-                        inline_keyboard=[[InlineKeyboardButton(text="✅ Xatolik to'g'irlandi", callback_data=f"fix_report:{report.id}")]]
-                    ),
-                )
-                admin_msg_ids.append(copied.message_id)
-            except Exception:  # noqa: BLE001
-                logger.exception("Xatolik xabarini adminga yuborib bo'lmadi")
-        report.admin_msg_ids = admin_msg_ids
-        db.commit()
+    if not user_details or report_id is None:
+        await state.clear()
+        await message.answer("Foydalanuvchi topilmadi. /start ni bosing.")
+        return
+
+    full_name, telegram_id, phone = user_details
+    admin_msg_ids: list[int] = []
+    for admin_id in settings.admin_id_set:
+        try:
+            header = await message.bot.send_message(
+                admin_id,
+                "🚨 <b>XATOLIK ANIQLANDI!</b>\n\n"
+                f"👤 Foydalanuvchi: {html.escape(full_name)}\n"
+                f"🆔 ID: <code>{telegram_id}</code>\n"
+                f"📱 Tel: {html.escape(phone)}\n"
+                f"🕐 Vaqt: {datetime.now(TASHKENT).strftime('%d.%m.%Y %H:%M')}",
+            )
+            copied = await message.bot.copy_message(
+                chat_id=admin_id,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                reply_to_message_id=header.message_id,
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="✅ Xatolik to'g'irlandi", callback_data=f"fix_report:{report_id}")]]
+                ),
+            )
+            admin_msg_ids.append(copied.message_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Xatolik xabarini adminga yuborib bo'lmadi")
+    with SessionLocal() as db:
+        report = db.get(ErrorReport, report_id)
+        if report:
+            report.admin_msg_ids = admin_msg_ids
+            db.commit()
 
     await state.clear()
     await message.answer(
@@ -883,31 +1234,38 @@ async def fix_report(callback: CallbackQuery) -> None:
         await callback.answer("Ruxsat yo'q", show_alert=True)
         return
     report_id = int(callback.data.split(":", 1)[1])
+    outcome = "updated"
+    user_telegram_id: int | None = None
     with SessionLocal() as db:
         report = db.scalar(select(ErrorReport).where(ErrorReport.id == report_id))
         if not report:
-            await callback.answer("Xabar topilmadi", show_alert=True)
-            return
-        if report.status == "fixed":
-            await callback.answer("Bu xatolik avval to'g'irlangan")
-            return
-        report.status = "fixed"
-        report.fixed_at = utcnow()
-        report.fixed_by = callback.from_user.id
-        user = db.scalar(select(User).where(User.id == report.user_id))
-        db.commit()
+            outcome = "missing"
+        elif report.status == "fixed":
+            outcome = "already_fixed"
+        else:
+            report.status = "fixed"
+            report.fixed_at = utcnow()
+            report.fixed_by = callback.from_user.id
+            user_telegram_id = db.scalar(select(User.telegram_id).where(User.id == report.user_id))
+            db.commit()
+    if outcome == "missing":
+        await safe_callback_answer(callback, "Xabar topilmadi", show_alert=True)
+        return
+    if outcome == "already_fixed":
+        await safe_callback_answer(callback, "Bu xatolik avval to'g'irlangan")
+        return
     if callback.message:
         await callback.message.edit_reply_markup(
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text=f"✅ To'g'irlandi ({datetime.now(TASHKENT).strftime('%d.%m.%Y')})", callback_data="already_fixed")]]
             )
         )
-    if user:
+    if user_telegram_id:
         try:
-            await callback.bot.send_message(user.telegram_id, "✅ Siz yuborgan xatolik to'g'irlandi!\nE'tiboringiz uchun rahmat! 🙏")
+            await callback.bot.send_message(user_telegram_id, "✅ Siz yuborgan xatolik to'g'irlandi!\nE'tiboringiz uchun rahmat! 🙏")
         except TelegramForbiddenError:
             pass
-    await callback.answer("Xatolik to'g'irlangan deb belgilandi")
+    await safe_callback_answer(callback, "Xatolik to'g'irlangan deb belgilandi")
 
 
 @router.callback_query(F.data == "already_fixed")
@@ -1463,10 +1821,97 @@ async def group_quiz_stop_vote(callback: CallbackQuery) -> None:
             pass
 
 
+@router.callback_query(F.data.startswith("gquiz:status:"))
+async def group_quiz_status_refresh(callback: CallbackQuery) -> None:
+    if not callback.message:
+        await safe_callback_answer(callback, "Quiz topilmadi", show_alert=True)
+        return
+    try:
+        session_id = int(callback.data.rsplit(":", 1)[1])
+    except (TypeError, ValueError):
+        await safe_callback_answer(callback, "Quiz ma'lumoti noto'g'ri", show_alert=True)
+        return
+    retry_question = False
+    with SessionLocal() as db:
+        session = db.scalar(
+            select(GroupQuizSession)
+            .where(GroupQuizSession.id == session_id)
+            .with_for_update()
+        )
+        if session and session.status == "active":
+            question = db.scalar(
+                select(GroupQuizQuestion).where(
+                    GroupQuizQuestion.session_id == session.id,
+                    GroupQuizQuestion.order_index == session.current_index + 1,
+                )
+            )
+            if question and not question.message_id and question.last_error not in {None, "sending"}:
+                question.delivery_attempts = 0
+                question.last_error = None
+                session.last_error = None
+                db.commit()
+                retry_question = True
+    await update_group_quiz_status(callback.bot, session_id)
+    if retry_question:
+        spawn_background(send_group_quiz_question(callback.bot, session_id))
+        await safe_callback_answer(callback, "Savol qayta yuborilmoqda")
+        return
+    await safe_callback_answer(callback, "Holat yangilandi")
+
+
+@router.callback_query(F.data.startswith("gquiz:admin_stop:"))
+async def group_quiz_admin_stop(callback: CallbackQuery) -> None:
+    if not callback.message or not callback.from_user or not is_group_chat(callback.message):
+        await safe_callback_answer(callback, "Bu amal faqat guruhda ishlaydi", show_alert=True)
+        return
+    if not await user_can_manage_group_quiz(callback.message, callback.from_user.id):
+        await safe_callback_answer(callback, "Faqat guruh admini to'xtata oladi", show_alert=True)
+        return
+    try:
+        session_id = int(callback.data.rsplit(":", 1)[1])
+    except (TypeError, ValueError):
+        await safe_callback_answer(callback, "Quiz ma'lumoti noto'g'ri", show_alert=True)
+        return
+    action = "missing"
+    with SessionLocal() as db:
+        session = db.scalar(
+            select(GroupQuizSession)
+            .where(GroupQuizSession.id == session_id, GroupQuizSession.chat_id == callback.message.chat.id)
+            .with_for_update()
+        )
+        if session and session.status in {"pending_start", "starting"}:
+            db.delete(session)
+            db.commit()
+            action = "cancelled"
+        elif session and session.status in {"active", "stopping"}:
+            session.status = "stopping"
+            session.finished_at = session.finished_at or utcnow()
+            db.commit()
+            action = "finish"
+    if action == "missing":
+        await safe_callback_answer(callback, "Aktiv quiz topilmadi", show_alert=True)
+        return
+    if action == "cancelled":
+        await safe_callback_answer(callback, "Test boshlanishi bekor qilindi")
+        try:
+            await callback.message.edit_text("👑 <b>Admin test boshlanishini bekor qildi.</b>")
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    await safe_callback_answer(callback, "Quiz to'xtatilmoqda")
+    await send_group_quiz_results(callback.bot, session_id, stopped_early=True)
+
+
 @router.poll_answer()
 async def group_quiz_poll_answer(poll_answer: PollAnswer) -> None:
     if not poll_answer.option_ids:
         return
+    stored = await asyncio.to_thread(store_group_quiz_poll_answer, poll_answer)
+    if not stored:
+        spawn_background(retry_group_quiz_poll_answer(poll_answer))
+
+
+def store_group_quiz_poll_answer(poll_answer: PollAnswer) -> bool:
     selected_option = int(poll_answer.option_ids[0])
     user = poll_answer.user
     with SessionLocal() as db:
@@ -1475,8 +1920,10 @@ async def group_quiz_poll_answer(poll_answer: PollAnswer) -> None:
             .options(selectinload(GroupQuizQuestion.session))
             .where(GroupQuizQuestion.poll_id == poll_answer.poll_id)
         )
-        if not quiz_question or quiz_question.session.status != "active":
-            return
+        if not quiz_question:
+            return False
+        if quiz_question.session.status != "active":
+            return True
         existing = db.scalar(
             select(GroupQuizAnswer).where(
                 GroupQuizAnswer.session_id == quiz_question.session_id,
@@ -1486,24 +1933,28 @@ async def group_quiz_poll_answer(poll_answer: PollAnswer) -> None:
         )
         is_correct_answer = selected_option == quiz_question.correct_option_id
         if existing:
-            existing.option_id = selected_option
-            existing.is_correct = is_correct_answer
-            existing.answered_at = utcnow()
-            existing.username = user.username
-            existing.full_name = user.full_name
-        else:
-            db.add(
-                GroupQuizAnswer(
-                    session_id=quiz_question.session_id,
-                    quiz_question_id=quiz_question.id,
-                    user_tg_id=user.id,
-                    username=user.username,
-                    full_name=user.full_name,
-                    option_id=selected_option,
-                    is_correct=is_correct_answer,
-                )
+            return True
+        db.add(
+            GroupQuizAnswer(
+                session_id=quiz_question.session_id,
+                quiz_question_id=quiz_question.id,
+                user_tg_id=user.id,
+                username=user.username,
+                full_name=user.full_name,
+                option_id=selected_option,
+                is_correct=is_correct_answer,
             )
+        )
         db.commit()
+    return True
+
+
+async def retry_group_quiz_poll_answer(poll_answer: PollAnswer) -> None:
+    for attempt in range(1, 6):
+        await asyncio.sleep(attempt)
+        if await asyncio.to_thread(store_group_quiz_poll_answer, poll_answer):
+            return
+    logger.warning("Telegram poll javobi savol bilan bog'lanmadi: poll_id=%s", poll_answer.poll_id)
 
 
 @router.message(F.text.startswith("/"), F.chat.type.in_(GROUP_CHAT_TYPES))
@@ -1529,14 +1980,14 @@ async def unknown_text(message: Message) -> None:
 
 
 async def recover_group_quizzes(bot_obj: Bot) -> None:
-    recovery_actions: list[tuple[str, int, int]] = []
+    recovery_actions: list[tuple[str, int, int, int]] = []
     cancelled_start_chats: list[int] = []
+    expired_active_chats: list[int] = []
     now = utcnow()
     with SessionLocal() as db:
         sessions = list(
             db.scalars(
                 select(GroupQuizSession)
-                .options(selectinload(GroupQuizSession.questions))
                 .where(GroupQuizSession.status.in_(GROUP_QUIZ_LIVE_STATUSES))
                 .order_by(GroupQuizSession.id)
             ).unique()
@@ -1545,7 +1996,7 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
             if session.status == "pending_start":
                 deadline = normalized_utc(session.start_vote_deadline)
                 seconds = max(0, int((deadline - now).total_seconds())) if deadline else 0
-                recovery_actions.append(("start_vote", session.id, seconds))
+                recovery_actions.append(("start_vote", session.id, seconds, 0))
             elif session.status == "starting":
                 # "starting" bir necha soniyalik o'tish holati. Server qayta
                 # ishga tushganda uni avtomatik davom ettirish guruhda kutilmagan
@@ -1553,27 +2004,40 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
                 cancelled_start_chats.append(session.chat_id)
                 db.delete(session)
             elif session.status == "stopping":
-                recovery_actions.append(("finish", session.id, 0))
+                recovery_actions.append(("finish", session.id, 0, 0))
             elif session.status == "active":
-                current = next(
-                    (question for question in session.questions if question.order_index == session.current_index + 1),
-                    None,
+                started_at = normalized_utc(session.started_at)
+                expected_lifetime_seconds = max(
+                    15 * 60,
+                    session.total_questions * (session.question_seconds + 10) + 10 * 60,
+                )
+                if started_at and (now - started_at).total_seconds() > expected_lifetime_seconds:
+                    expired_active_chats.append(session.chat_id)
+                    db.delete(session)
+                    continue
+                current = db.scalar(
+                    select(GroupQuizQuestion).where(
+                        GroupQuizQuestion.session_id == session.id,
+                        GroupQuizQuestion.order_index == session.current_index + 1,
+                    )
                 )
                 if not current or not current.sent_at:
-                    recovery_actions.append(("send", session.id, 0))
+                    if current and current.last_error == "sending":
+                        current.last_error = None
+                    recovery_actions.append(("send", session.id, 0, session.current_index))
                 else:
                     sent_at = normalized_utc(current.sent_at) or now
                     elapsed = max(0, int((now - sent_at).total_seconds()))
                     seconds = max(0, session.question_seconds - elapsed)
-                    recovery_actions.append(("advance", session.id, seconds))
+                    recovery_actions.append(("advance", session.id, seconds, session.current_index))
                 stop_deadline = normalized_utc(session.stop_vote_deadline)
                 if stop_deadline:
                     stop_seconds = max(0, int((stop_deadline - now).total_seconds()))
-                    recovery_actions.append(("stop_vote", session.id, stop_seconds))
-        if cancelled_start_chats:
+                    recovery_actions.append(("stop_vote", session.id, stop_seconds, 0))
+        if cancelled_start_chats or expired_active_chats or recovery_actions:
             db.commit()
 
-    for action, session_id, seconds in recovery_actions:
+    for action, session_id, seconds, expected_index in recovery_actions:
         if action == "start_vote":
             spawn_background(expire_start_vote(bot_obj, session_id, seconds))
         elif action == "finish":
@@ -1581,7 +2045,7 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
         elif action == "send":
             spawn_background(send_group_quiz_question(bot_obj, session_id))
         elif action == "advance":
-            spawn_background(advance_group_quiz_later(bot_obj, session_id, seconds))
+            spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, seconds))
         elif action == "stop_vote":
             spawn_background(expire_stop_vote(bot_obj, session_id, seconds))
     for chat_id in cancelled_start_chats:
@@ -1592,8 +2056,18 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
                 f"Yangi test uchun /start@{resolved_bot_username} ni bosing.",
             )
         )
+    for chat_id in expired_active_chats:
+        spawn_background(
+            bot_obj.send_message(
+                chat_id,
+                "⚠️ Oldingi guruh testi uzoq uzilish sabab xavfsiz bekor qilindi. "
+                f"Yangi test uchun /start@{resolved_bot_username} ni bosing.",
+            )
+        )
     if cancelled_start_chats:
         logger.warning("%s ta qotib qolgan starting quiz sessiyasi bekor qilindi", len(cancelled_start_chats))
+    if expired_active_chats:
+        logger.warning("%s ta eskirgan active quiz sessiyasi bekor qilindi", len(expired_active_chats))
     if recovery_actions:
         logger.info("%s ta guruh quiz tiklash amali rejalashtirildi", len(recovery_actions))
 
@@ -1615,6 +2089,7 @@ async def setup_bot() -> None:
         dp = Dispatcher()
         dp.include_router(router)
     await recover_group_quizzes(bot)
+    await recover_telegram_updates()
     if settings.normalized_webapp_url.startswith("https://") and settings.webhook_secret:
         webhook_url = f"{settings.normalized_webapp_url}/api/telegram/webhook"
         spawn_background(configure_telegram(bot, webhook_url))

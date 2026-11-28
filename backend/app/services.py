@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,6 +26,11 @@ CLASSIFIER_NOT_APPEARED_ID = 0
 def as_utc(value: datetime) -> datetime:
     """SQLite timezone ma'lumotini olib tashlasa ham datetime'ni UTC sifatida ishlatadi."""
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def normalize_question_key(value: str) -> str:
+    normalized = re.sub(r"\s+", " ", value.strip().casefold())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def serialize_question(question: Question) -> dict[str, Any]:
@@ -104,7 +111,6 @@ def create_attempt(
     requested_count: int | None = None,
     feedback_mode: str = "practice",
 ) -> Attempt:
-    db.execute(delete(AttemptResultCache).where(AttemptResultCache.expires_at < datetime.now(timezone.utc)))
     existing_attempts = list(db.scalars(select(Attempt).where(Attempt.user_id == user.id, Attempt.finished_at.is_(None))))
     for existing in existing_attempts:
         db.delete(existing)
@@ -181,10 +187,16 @@ def get_attempt(db: Session, attempt_id: int, user_id: int) -> Attempt:
     return attempt
 
 
-def remaining_seconds(attempt: Attempt) -> int | None:
+def attempt_deadline(attempt: Attempt) -> datetime | None:
     if not attempt.test.time_limit_minutes:
         return None
-    deadline = as_utc(attempt.started_at) + timedelta(minutes=attempt.test.time_limit_minutes)
+    return as_utc(attempt.started_at) + timedelta(minutes=attempt.test.time_limit_minutes)
+
+
+def remaining_seconds(attempt: Attempt) -> int | None:
+    deadline = attempt_deadline(attempt)
+    if deadline is None:
+        return None
     return max(0, int((deadline - datetime.now(timezone.utc)).total_seconds()))
 
 
@@ -237,7 +249,23 @@ def serialize_attempt(attempt: Attempt, include_correct_for_answered: bool = Tru
         "correct_count": attempt.correct_count,
         "time_limit_minutes": attempt.test.time_limit_minutes,
         "remaining_seconds": remaining_seconds(attempt),
+        "deadline_at": attempt_deadline(attempt).isoformat() if attempt_deadline(attempt) else None,
         "questions": questions,
+    }
+
+
+def serialize_attempt_summary(attempt: Attempt, answered_count: int) -> dict[str, Any]:
+    return {
+        "id": attempt.id,
+        "test_id": attempt.test_id,
+        "test_name": attempt.test.name,
+        "test_mode": attempt.test.test_mode,
+        "feedback_mode": attempt.feedback_mode,
+        "started_at": attempt.started_at.isoformat(),
+        "total_questions": attempt.total_questions,
+        "answered_count": answered_count,
+        "remaining_seconds": remaining_seconds(attempt),
+        "deadline_at": attempt_deadline(attempt).isoformat() if attempt_deadline(attempt) else None,
     }
 
 
@@ -279,6 +307,7 @@ def submit_answer_by_id(db: Session, attempt_id: int, user_id: int, question_id:
         select(Attempt)
         .options(selectinload(Attempt.test))
         .where(Attempt.id == attempt_id, Attempt.user_id == user_id)
+        .with_for_update()
     )
     if not attempt:
         raise HTTPException(status_code=404, detail="Urinish topilmadi")
@@ -389,6 +418,7 @@ def promote_question_if_needed(db: Session, question: Question) -> bool:
     clone = Question(
         source_id=target_source.id,
         question_text=question.question_text,
+        normalized_key=normalize_question_key(question.question_text),
         question_type=question.question_type,
         topic=question.topic,
         difficulty=question.difficulty,
@@ -406,6 +436,7 @@ def submit_classification_by_id(db: Session, attempt_id: int, user: User, questi
         select(Attempt)
         .options(selectinload(Attempt.test))
         .where(Attempt.id == attempt_id, Attempt.user_id == user.id)
+        .with_for_update()
     )
     if not attempt:
         raise HTTPException(status_code=404, detail="Urinish topilmadi")
@@ -517,6 +548,7 @@ def finish_attempt(db: Session, attempt: Attempt) -> dict[str, Any]:
         correct_answer = next((value for value in item.answers_snapshot if value.get("correct")), None)
         review.append(
             {
+                "question_id": item.question_id,
                 "order_index": item.order_index,
                 "question_text": item.question_text_snapshot,
                 "answers": [
@@ -531,6 +563,7 @@ def finish_attempt(db: Session, attempt: Attempt) -> dict[str, Any]:
         )
     result = {
         "attempt_id": attempt.id,
+        "test_id": attempt.test_id,
         "test_name": attempt.test.name,
         "test_mode": attempt.test.test_mode,
         "total": total,
@@ -545,6 +578,7 @@ def finish_attempt(db: Session, attempt: Attempt) -> dict[str, Any]:
     }
     db.add(
         TestAttemptStat(
+            user_id=attempt.user_id,
             test_id=attempt.test_id,
             test_name_snapshot=attempt.test.name,
             finished_at=finished_at,
@@ -562,18 +596,29 @@ def finish_attempt(db: Session, attempt: Attempt) -> dict[str, Any]:
         .with_for_update()
     )
     if not daily:
-        daily = DailyTestStat(
-            stat_date=local_date,
-            test_key=test_key,
-            test_id=attempt.test_id,
-            test_name_snapshot=attempt.test.name,
-            attempt_count=0,
-            total_questions=0,
-            total_correct=0,
-            total_percentage=0,
-            total_spent_seconds=0,
-        )
-        db.add(daily)
+        try:
+            with db.begin_nested():
+                daily = DailyTestStat(
+                    stat_date=local_date,
+                    test_key=test_key,
+                    test_id=attempt.test_id,
+                    test_name_snapshot=attempt.test.name,
+                    attempt_count=0,
+                    total_questions=0,
+                    total_correct=0,
+                    total_percentage=0,
+                    total_spent_seconds=0,
+                )
+                db.add(daily)
+                db.flush()
+        except IntegrityError:
+            daily = db.scalar(
+                select(DailyTestStat)
+                .where(DailyTestStat.stat_date == local_date, DailyTestStat.test_key == test_key)
+                .with_for_update()
+            )
+            if not daily:
+                raise
     daily.attempt_count += 1
     daily.total_questions += total
     daily.total_correct += correct
@@ -584,13 +629,11 @@ def finish_attempt(db: Session, attempt: Attempt) -> dict[str, Any]:
             attempt_id=attempt.id,
             user_id=attempt.user_id,
             result=result,
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         )
     )
     db.delete(attempt)
     db.flush()
-    old_stat_ids = select(TestAttemptStat.id).order_by(TestAttemptStat.finished_at.desc()).offset(100)
-    db.execute(delete(TestAttemptStat).where(TestAttemptStat.id.in_(old_stat_ids)))
     db.commit()
     return result
 
@@ -606,8 +649,77 @@ def finish_attempt_by_id(db: Session, attempt_id: int, user_id: int) -> dict[str
     )
     if cached:
         return cached.result
-    attempt = get_attempt(db, attempt_id, user_id)
+    attempt = db.scalar(
+        select(Attempt)
+        .options(selectinload(Attempt.questions), selectinload(Attempt.test))
+        .where(Attempt.id == attempt_id, Attempt.user_id == user_id)
+        .with_for_update()
+    )
+    if not attempt:
+        cached = db.scalar(
+            select(AttemptResultCache).where(
+                AttemptResultCache.attempt_id == attempt_id,
+                AttemptResultCache.user_id == user_id,
+                AttemptResultCache.expires_at >= now,
+            )
+        )
+        if cached:
+            return cached.result
+        raise HTTPException(status_code=404, detail="Urinish topilmadi")
     return finish_attempt(db, attempt)
+
+
+def create_mistake_attempt(db: Session, user: User, source_attempt_id: int) -> Attempt:
+    now = datetime.now(timezone.utc)
+    cached = db.scalar(
+        select(AttemptResultCache).where(
+            AttemptResultCache.attempt_id == source_attempt_id,
+            AttemptResultCache.user_id == user.id,
+            AttemptResultCache.expires_at >= now,
+        )
+    )
+    if not cached:
+        raise HTTPException(status_code=404, detail="Natija muddati tugagan yoki topilmadi")
+    result = cached.result
+    mistakes = [item for item in result.get("review", []) if item.get("is_correct") is not True]
+    if not mistakes:
+        raise HTTPException(status_code=422, detail="Qayta ishlash uchun xato yoki javobsiz savol yo'q")
+    test_id = int(result.get("test_id") or 0)
+    test = db.scalar(select(Test).where(Test.id == test_id, Test.is_active.is_(True)))
+    if not test:
+        raise HTTPException(status_code=404, detail="Test faol emas yoki o'chirilgan")
+
+    db.execute(delete(Attempt).where(Attempt.user_id == user.id, Attempt.finished_at.is_(None)))
+    candidate_question_ids = {int(item["question_id"]) for item in mistakes if item.get("question_id")}
+    existing_question_ids = set(
+        db.scalars(select(Question.id).where(Question.id.in_(candidate_question_ids)))
+    ) if candidate_question_ids else set()
+    attempt = Attempt(
+        user_id=user.id,
+        test_id=test.id,
+        total_questions=len(mistakes),
+        correct_count=0,
+        feedback_mode="practice",
+    )
+    db.add(attempt)
+    db.flush()
+    for index, item in enumerate(mistakes, start=1):
+        db.add(
+            AttemptQuestion(
+                attempt_id=attempt.id,
+                question_id=(
+                    int(item["question_id"])
+                    if item.get("question_id") and int(item["question_id"]) in existing_question_ids
+                    else None
+                ),
+                order_index=index,
+                question_text_snapshot=str(item.get("question_text") or ""),
+                explanation_snapshot=item.get("explanation"),
+                answers_snapshot=list(item.get("answers") or []),
+            )
+        )
+    db.commit()
+    return get_attempt(db, attempt.id, user.id)
 
 
 def review_attempt(attempt: Attempt) -> dict[str, Any]:
@@ -633,12 +745,28 @@ def review_attempt(attempt: Attempt) -> dict[str, Any]:
 
 
 def user_stats(db: Session, user: User) -> dict[str, Any]:
+    today_start = datetime.now(TASHKENT).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    count, total_percentage, best_percentage, today = db.execute(
+        select(
+            func.count(TestAttemptStat.id),
+            func.coalesce(func.sum(TestAttemptStat.percentage), 0),
+            func.coalesce(func.max(TestAttemptStat.percentage), 0),
+            func.count(TestAttemptStat.id).filter(TestAttemptStat.finished_at >= today_start),
+        ).where(TestAttemptStat.user_id == user.id)
+    ).one()
+    best = db.execute(
+        select(TestAttemptStat.test_name_snapshot, TestAttemptStat.percentage)
+        .where(TestAttemptStat.user_id == user.id)
+        .order_by(TestAttemptStat.percentage.desc(), TestAttemptStat.finished_at.desc())
+        .limit(1)
+    ).first()
+    total_count = int(count or 0)
     return {
-        "count": 0,
-        "average": 0,
-        "best_percentage": 0,
-        "best_test": None,
-        "today": 0,
+        "count": total_count,
+        "average": round(int(total_percentage or 0) / total_count) if total_count else 0,
+        "best_percentage": int(best_percentage or 0),
+        "best_test": best[0] if best else None,
+        "today": int(today or 0),
     }
 
 

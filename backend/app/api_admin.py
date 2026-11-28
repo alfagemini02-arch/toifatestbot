@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -14,7 +13,20 @@ from .config import get_settings
 from .database import get_db
 from .deps import get_current_admin
 from .importers import ParsedQuestion, parse_uploaded_file
-from .models import Answer, Attempt, DailyTestStat, ErrorReport, Question, Source, TelegramGroup, Test, TestAttemptStat, TestRule, utcnow
+from .models import (
+    Answer,
+    Attempt,
+    DailyTestStat,
+    ErrorReport,
+    GroupQuizSession,
+    Question,
+    Source,
+    TelegramGroup,
+    Test,
+    TestAttemptStat,
+    TestRule,
+    utcnow,
+)
 from .schemas import (
     ImportCommitRequest,
     QuestionBulkDeleteRequest,
@@ -26,14 +38,10 @@ from .schemas import (
     TelegramGroupInput,
     TestInput,
 )
-from .services import admin_dashboard_stats, serialize_question, serialize_test
+from .services import admin_dashboard_stats, normalize_question_key, serialize_question, serialize_test
 
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(get_current_admin)])
 settings = get_settings()
-
-
-def _duplicate_key(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip().casefold())
 
 
 def _source_or_404(db: Session, source_id: int) -> Source:
@@ -83,10 +91,10 @@ def _report_or_404(db: Session, report_id: int) -> ErrorReport:
     return report
 
 
-def _serialize_report(db: Session, report: ErrorReport) -> dict:
+def _serialize_report(db: Session, report: ErrorReport, question_map: dict[int, Question] | None = None) -> dict:
     question_payload = None
     if report.question_id:
-        question = db.scalar(
+        question = question_map.get(report.question_id) if question_map is not None else db.scalar(
             select(Question)
             .options(selectinload(Question.answers), selectinload(Question.source))
             .where(Question.id == report.question_id)
@@ -136,6 +144,48 @@ def stats(db: Session = Depends(get_db)) -> dict:
 def list_telegram_groups(db: Session = Depends(get_db)) -> list[dict]:
     groups = list(db.scalars(select(TelegramGroup).order_by(TelegramGroup.created_at.desc())))
     return [_serialize_telegram_group(group) for group in groups]
+
+
+@router.get("/group-quizzes")
+def list_group_quizzes(db: Session = Depends(get_db)) -> list[dict]:
+    sessions = list(
+        db.scalars(
+            select(GroupQuizSession)
+            .where(GroupQuizSession.status.in_(("pending_start", "starting", "active", "stopping")))
+            .order_by(GroupQuizSession.started_at.desc())
+        )
+    )
+    return [
+        {
+            "id": session.id,
+            "chat_id": session.chat_id,
+            "test_name": session.test_name_snapshot,
+            "status": session.status,
+            "current_question": min(session.current_index + 1, session.total_questions),
+            "total_questions": session.total_questions,
+            "started_at": session.started_at.isoformat(),
+            "updated_at": session.updated_at.isoformat() if session.updated_at else None,
+            "last_error": session.last_error,
+            "result_attempts": session.result_attempts,
+        }
+        for session in sessions
+    ]
+
+
+@router.post("/group-quizzes/{session_id}/finish")
+async def finish_group_quiz(session_id: int, db: Session = Depends(get_db)) -> dict:
+    session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
+    if not session:
+        raise HTTPException(status_code=404, detail="Guruh quizi topilmadi")
+    session.status = "stopping"
+    session.finished_at = session.finished_at or utcnow()
+    db.commit()
+    from . import bot as bot_module
+
+    if not bot_module.bot:
+        raise HTTPException(status_code=503, detail="Telegram bot ulanmagan")
+    await bot_module.send_group_quiz_results(bot_module.bot, session_id, stopped_early=True)
+    return {"finished": True}
 
 
 @router.post("/telegram-groups", status_code=201)
@@ -197,8 +247,17 @@ def list_reports(
     reports = list(
         db.scalars(query.order_by(ErrorReport.created_at.desc()).offset((page - 1) * page_size).limit(page_size))
     )
+    question_ids = {report.question_id for report in reports if report.question_id}
+    question_map = {
+        question.id: question
+        for question in db.scalars(
+            select(Question)
+            .options(selectinload(Question.answers), selectinload(Question.source))
+            .where(Question.id.in_(question_ids))
+        ).unique()
+    } if question_ids else {}
     return {
-        "items": [_serialize_report(db, report) for report in reports],
+        "items": [_serialize_report(db, report, question_map) for report in reports],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -343,7 +402,7 @@ def source_duplicates(source_id: int, db: Session = Depends(get_db)) -> dict:
     for question_id, question_text in db.execute(
         select(Question.id, Question.question_text).where(Question.source_id == source_id).order_by(Question.id)
     ).all():
-        light_groups[_duplicate_key(question_text)].append(question_id)
+        light_groups[normalize_question_key(question_text)].append(question_id)
     duplicate_ids = [question_id for ids in light_groups.values() if len(ids) > 1 for question_id in ids]
     loaded = {
         question.id: question
@@ -381,7 +440,7 @@ def deduplicate_source(source_id: int, db: Session = Depends(get_db)) -> dict:
     )
     groups: dict[str, list[Question]] = defaultdict(list)
     for question in questions:
-        groups[_duplicate_key(question.question_text)].append(question)
+        groups[normalize_question_key(question.question_text)].append(question)
 
     delete_ids: list[int] = []
     for items in groups.values():
@@ -404,6 +463,7 @@ def create_question(payload: QuestionInput, db: Session = Depends(get_db)) -> di
     question = Question(
         source_id=payload.source_id,
         question_text=payload.question_text.strip(),
+        normalized_key=normalize_question_key(payload.question_text),
         topic=payload.topic.strip() if payload.topic else None,
         difficulty=payload.difficulty,
         explanation=payload.explanation.strip() if payload.explanation else None,
@@ -422,6 +482,7 @@ def update_question(question_id: int, payload: QuestionInput, db: Session = Depe
     _source_or_404(db, payload.source_id)
     question.source_id = payload.source_id
     question.question_text = payload.question_text.strip()
+    question.normalized_key = normalize_question_key(payload.question_text)
     question.topic = payload.topic.strip() if payload.topic else None
     question.difficulty = payload.difficulty
     question.explanation = payload.explanation.strip() if payload.explanation else None
@@ -464,6 +525,7 @@ def move_questions(payload: QuestionMoveRequest, db: Session = Depends(get_db)) 
     for question in questions:
         if question.source_id != target_source.id:
             question.source_id = target_source.id
+            question.normalized_key = normalize_question_key(question.question_text)
             moved += 1
     db.commit()
     return {"moved": moved, "target_source": {"id": target_source.id, "name": target_source.name}}
@@ -615,19 +677,30 @@ async def parse_import(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if source_id:
-        existing = {
-            text.casefold()
-            for text in db.scalars(select(Question.question_text).where(Question.source_id == source_id))
-        }
+        incoming_keys = {normalize_question_key(item.question) for item in parsed}
+        existing = set(
+            db.scalars(
+                select(Question.normalized_key).where(
+                    Question.source_id == source_id,
+                    Question.normalized_key.in_(incoming_keys),
+                )
+            )
+        )
         for item in parsed:
-            item.duplicate_in_database = item.question.casefold() in existing
+            item.duplicate_in_database = normalize_question_key(item.question) in existing
     elif db_mode == "full":
+        source_names = {item.source_name.casefold() for item in parsed if item.source_name}
+        incoming_keys = {normalize_question_key(item.question) for item in parsed}
         source_groups: dict[str, set[str]] = defaultdict(set)
-        for source_name, question_text in db.execute(select(Source.name, Question.question_text).join(Question, Question.source_id == Source.id)).all():
-            source_groups[source_name.casefold()].add(question_text.casefold())
+        for source_name, normalized_key in db.execute(
+            select(Source.name, Question.normalized_key)
+            .join(Question, Question.source_id == Source.id)
+            .where(func.lower(Source.name).in_(source_names), Question.normalized_key.in_(incoming_keys))
+        ).all():
+            source_groups[source_name.casefold()].add(normalized_key)
         for item in parsed:
             if item.source_name:
-                item.duplicate_in_database = item.question.casefold() in source_groups[item.source_name.casefold()]
+                item.duplicate_in_database = normalize_question_key(item.question) in source_groups[item.source_name.casefold()]
 
     valid_count = sum(1 for item in parsed if item.valid)
     return {
@@ -666,6 +739,7 @@ def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -
     skipped = 0
     source_cache: dict[str, Source] = {}
     existing_by_source: dict[int, set[str]] = {}
+    incoming_keys = {normalize_question_key(item.question) for item in payload.questions}
     for item in payload.questions:
         parsed = ParsedQuestion(
             question=item.question.strip(),
@@ -696,11 +770,15 @@ def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -
 
         if payload.skip_duplicates:
             if source.id not in existing_by_source:
-                existing_by_source[source.id] = {
-                    _duplicate_key(text)
-                    for text in db.scalars(select(Question.question_text).where(Question.source_id == source.id))
-                }
-            normalized = _duplicate_key(item.question)
+                existing_by_source[source.id] = set(
+                    db.scalars(
+                        select(Question.normalized_key).where(
+                            Question.source_id == source.id,
+                            Question.normalized_key.in_(incoming_keys),
+                        )
+                    )
+                )
+            normalized = normalize_question_key(item.question)
             if normalized in existing_by_source[source.id]:
                 skipped += 1
                 continue
@@ -709,6 +787,7 @@ def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -
         question = Question(
             source_id=source.id,
             question_text=item.question.strip(),
+            normalized_key=normalize_question_key(item.question),
             answers=[
                 Answer(answer_text=answer.text.strip(), is_correct=answer.correct, position=position)
                 for position, answer in enumerate(item.answers)

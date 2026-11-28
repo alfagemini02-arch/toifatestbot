@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,10 +17,10 @@ from sqlalchemy import text
 from .api_admin import router as admin_router
 from .api_auth import router as auth_router
 from .api_user import router as user_router
-from .bot import process_update, setup_bot, shutdown_bot
+from .bot import queue_telegram_update, setup_bot, shutdown_bot
 from .config import get_settings
 from .database import SessionLocal
-from .seed import initialize_database
+from .seed import cleanup_transient_data, initialize_database
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,12 +30,26 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+async def maintenance_loop() -> None:
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            await asyncio.to_thread(cleanup_transient_data)
+        except Exception:  # noqa: BLE001
+            logger.exception("Davriy ma'lumot tozalash bajarilmadi")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ANN201, ARG001
     initialize_database()
     await setup_bot()
-    yield
-    await shutdown_bot()
+    maintenance_task = asyncio.create_task(maintenance_loop())
+    try:
+        yield
+    finally:
+        maintenance_task.cancel()
+        await asyncio.gather(maintenance_task, return_exceptions=True)
+        await shutdown_bot()
 
 
 app = FastAPI(
@@ -66,8 +82,13 @@ app.include_router(admin_router)
 async def uptime_head_middleware(request: Request, call_next):  # noqa: ANN001, ANN201
     if request.method == "HEAD" and request.url.path in {"/", "/health", "/api/health"}:
         return Response(status_code=200)
+    started_at = perf_counter()
     response = await call_next(request)
+    elapsed_ms = round((perf_counter() - started_at) * 1000)
     path = request.url.path
+    response.headers["Server-Timing"] = f"app;dur={elapsed_ms}"
+    if elapsed_ms >= 2000:
+        logger.warning("Sekin HTTP so'rov: %s %s status=%s duration_ms=%s", request.method, path, response.status_code, elapsed_ms)
     if "/assets/" in path:
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     elif path.endswith((".png", ".jpg", ".webp", ".woff2")):
@@ -117,7 +138,7 @@ async def telegram_webhook(
     if not settings.webhook_secret or x_telegram_bot_api_secret_token != settings.webhook_secret:
         raise HTTPException(status_code=403, detail="Webhook secret noto'g'ri")
     payload = await request.json()
-    await process_update(payload)
+    await queue_telegram_update(payload)
     return {"ok": True}
 
 

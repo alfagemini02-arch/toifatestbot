@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from .database import get_db
 from .deps import enforce_rate_limit, get_current_user
-from .models import Attempt, AttemptQuestion, ErrorReport, Question, Test, User
+from .models import Attempt, AttemptQuestion, ErrorReport, Question, Test, TestAttemptStat, User
 from .schemas import AnswerSubmit, AttemptCreate, ClassificationSubmit, QuestionReportInput
 from .services import (
     auto_finish_if_expired,
     create_attempt,
+    create_mistake_attempt,
     finish_attempt_by_id,
     get_attempt,
     serialize_attempt,
+    serialize_attempt_summary,
     serialize_test,
     submit_answer_by_id,
     submit_classification_by_id,
@@ -52,7 +54,7 @@ def list_tests(user: User = Depends(get_current_user), db: Session = Depends(get
 def active_attempt(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict | None:
     attempt = db.scalar(
         select(Attempt)
-        .options(selectinload(Attempt.questions), selectinload(Attempt.test))
+        .options(selectinload(Attempt.test))
         .where(Attempt.user_id == user.id, Attempt.finished_at.is_(None))
         .order_by(Attempt.started_at.desc())
     )
@@ -61,7 +63,37 @@ def active_attempt(user: User = Depends(get_current_user), db: Session = Depends
     auto_finish_if_expired(db, attempt)
     if attempt.finished_at:
         return None
-    return serialize_attempt(attempt)
+    answered_count = db.scalar(
+        select(func.count(AttemptQuestion.id)).where(
+            AttemptQuestion.attempt_id == attempt.id,
+            AttemptQuestion.selected_answer_id.is_not(None),
+        )
+    ) or 0
+    return serialize_attempt_summary(attempt, int(answered_count))
+
+
+@router.get("/attempts/history")
+def attempt_history(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
+    rows = list(
+        db.scalars(
+            select(TestAttemptStat)
+            .where(TestAttemptStat.user_id == user.id)
+            .order_by(TestAttemptStat.finished_at.desc())
+            .limit(20)
+        )
+    )
+    return [
+        {
+            "id": row.id,
+            "test_name": row.test_name_snapshot,
+            "finished_at": row.finished_at.isoformat(),
+            "total_questions": row.total_questions,
+            "correct_count": row.correct_count,
+            "percentage": row.percentage,
+            "spent_seconds": row.spent_seconds,
+        }
+        for row in rows
+    ]
 
 
 @router.post("/attempts", status_code=201)
@@ -75,6 +107,15 @@ def start_attempt(payload: AttemptCreate, user: User = Depends(get_current_user)
         raise HTTPException(status_code=404, detail="Faol test topilmadi")
     attempt = create_attempt(db, user, test, payload.question_count, payload.feedback_mode)
     return serialize_attempt(attempt)
+
+
+@router.post("/attempts/{source_attempt_id}/mistakes", status_code=201)
+def retry_mistakes(
+    source_attempt_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return serialize_attempt(create_mistake_attempt(db, user, source_attempt_id))
 
 
 @router.get("/attempts/{attempt_id}")

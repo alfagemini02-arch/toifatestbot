@@ -46,11 +46,15 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 @event.listens_for(Engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, connection_record) -> None:  # noqa: ANN001, ARG001
+def _configure_connection(dbapi_connection, connection_record) -> None:  # noqa: ANN001, ARG001
+    cursor = dbapi_connection.cursor()
     if database_url.startswith("sqlite"):
-        cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+    else:
+        cursor.execute("SET lock_timeout TO '5s'")
+        cursor.execute("SET statement_timeout TO '30s'")
+        cursor.execute("SET idle_in_transaction_session_timeout TO '30s'")
+    cursor.close()
 
 
 def get_db() -> Generator[Session, None, None]:

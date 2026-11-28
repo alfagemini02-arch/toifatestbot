@@ -9,8 +9,21 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .config import get_settings
 from .database import Base, SessionLocal, engine
-from .models import Admin, Answer, Attempt, AttemptResultCache, DailyTestStat, Question, Source, Test, TestAttemptStat, TestRule
+from .models import (
+    Admin,
+    Answer,
+    Attempt,
+    AttemptResultCache,
+    DailyTestStat,
+    Question,
+    Source,
+    TelegramUpdateReceipt,
+    Test,
+    TestAttemptStat,
+    TestRule,
+)
 from .security import hash_password
+from .services import normalize_question_key
 
 settings = get_settings()
 TASHKENT = ZoneInfo("Asia/Tashkent")
@@ -73,19 +86,20 @@ def _backfill_daily_stats() -> None:
             db.commit()
 
 
-def _cleanup_transient_data() -> None:
+def cleanup_transient_data() -> None:
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
         db.execute(delete(AttemptResultCache).where(AttemptResultCache.expires_at < now))
         db.execute(delete(Attempt).where(Attempt.started_at < now - timedelta(hours=24)))
-        old_stat_ids = select(TestAttemptStat.id).order_by(TestAttemptStat.finished_at.desc()).offset(100)
-        db.execute(delete(TestAttemptStat).where(TestAttemptStat.id.in_(old_stat_ids)))
+        db.execute(delete(TelegramUpdateReceipt).where(TelegramUpdateReceipt.created_at < now - timedelta(days=7)))
+        db.execute(delete(TestAttemptStat).where(TestAttemptStat.finished_at < now - timedelta(days=365)))
         db.commit()
 
 
 def _run_lightweight_migrations() -> None:
     inspector = inspect(engine)
     table_names = set(inspector.get_table_names())
+    json_type = "JSON" if engine.dialect.name != "sqlite" else "TEXT"
 
     if "users" in table_names:
         with engine.begin() as connection:
@@ -93,7 +107,6 @@ def _run_lightweight_migrations() -> None:
 
     if "error_reports" in table_names:
         existing = {column["name"] for column in inspector.get_columns("error_reports")}
-        json_type = "JSON" if engine.dialect.name != "sqlite" else "TEXT"
         additions = {
             "question_id": "INTEGER",
             "attempt_id": "INTEGER",
@@ -109,6 +122,7 @@ def _run_lightweight_migrations() -> None:
     if "source_questions" in table_names:
         existing_questions = {column["name"] for column in inspector.get_columns("source_questions")}
         question_additions = {
+            "normalized_key": "VARCHAR(64)",
             "topic": "VARCHAR(255)",
             "difficulty": "VARCHAR(20) NOT NULL DEFAULT 'medium'",
             "explanation": "TEXT",
@@ -117,6 +131,24 @@ def _run_lightweight_migrations() -> None:
             for column_name, column_type in question_additions.items():
                 if column_name not in existing_questions:
                     connection.execute(text(f"ALTER TABLE source_questions ADD COLUMN {column_name} {column_type}"))
+
+        with SessionLocal() as db:
+            while True:
+                missing_keys = list(
+                    db.scalars(
+                        select(Question)
+                        .where(Question.normalized_key.is_(None))
+                        .order_by(Question.id)
+                        .limit(500)
+                    )
+                )
+                if not missing_keys:
+                    break
+                for question in missing_keys:
+                    question.normalized_key = normalize_question_key(question.question_text)
+                db.commit()
+        with engine.begin() as connection:
+            connection.execute(text("CREATE INDEX IF NOT EXISTS idx_question_source_normalized ON source_questions (source_id, normalized_key)"))
 
     if "tests" in table_names:
         existing_tests = {column["name"] for column in inspector.get_columns("tests")}
@@ -145,14 +177,42 @@ def _run_lightweight_migrations() -> None:
             "stop_vote_seconds": "INTEGER NOT NULL DEFAULT 60",
             "stop_vote_deadline": timestamp_type,
             "stop_vote_message_id": "BIGINT",
+            "status_message_id": "BIGINT",
+            "result_snapshot": json_type,
+            "result_attempts": "INTEGER NOT NULL DEFAULT 0",
+            "last_error": "TEXT",
+            "updated_at": timestamp_type,
         }
         with engine.begin() as connection:
             for column_name, column_type in session_additions.items():
                 if column_name not in existing_sessions:
                     connection.execute(text(f"ALTER TABLE group_quiz_sessions ADD COLUMN {column_name} {column_type}"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS idx_group_quiz_chat_status ON group_quiz_sessions (chat_id, status)"))
 
             # Old completed process rows are not needed for statistics or future quizzes.
             connection.execute(text("DELETE FROM group_quiz_sessions WHERE status IN ('finished', 'cancelled')"))
+
+    if "group_quiz_questions" in table_names:
+        existing_group_questions = {column["name"] for column in inspector.get_columns("group_quiz_questions")}
+        with engine.begin() as connection:
+            if "delivery_attempts" not in existing_group_questions:
+                connection.execute(text("ALTER TABLE group_quiz_questions ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0"))
+            if "last_error" not in existing_group_questions:
+                connection.execute(text("ALTER TABLE group_quiz_questions ADD COLUMN last_error TEXT"))
+
+    if "test_attempt_stats" in table_names:
+        existing_stats = {column["name"] for column in inspector.get_columns("test_attempt_stats")}
+        if "user_id" not in existing_stats:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE test_attempt_stats ADD COLUMN user_id INTEGER"))
+        with engine.begin() as connection:
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_test_attempt_stats_user_id ON test_attempt_stats (user_id)"))
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_attempt_stat_user_finished "
+                    "ON test_attempt_stats (user_id, finished_at)"
+                )
+            )
 
     if "attempts" in table_names:
         existing_attempts = {column["name"] for column in inspector.get_columns("attempts")}
@@ -200,7 +260,7 @@ def initialize_database() -> None:
     _run_lightweight_migrations()
     _ensure_search_index()
     _backfill_daily_stats()
-    _cleanup_transient_data()
+    cleanup_transient_data()
     with SessionLocal() as db:
         admin = db.scalar(select(Admin).where(Admin.username == settings.bootstrap_admin_username))
         if not admin and settings.bootstrap_admin_username and settings.bootstrap_admin_password:
@@ -226,7 +286,7 @@ def seed_demo_data() -> None:
             ("HTTPS nimani ta'minlaydi?", [("Shifrlangan aloqa", True), ("Faqat rasm yuklash", False), ("Kompyuterni o'chirish", False), ("Domen sotib olish", False)]),
         ]
         for text, answers in samples:
-            question = Question(source_id=source.id, question_text=text)
+            question = Question(source_id=source.id, question_text=text, normalized_key=normalize_question_key(text))
             db.add(question)
             db.flush()
             for position, (answer_text, correct) in enumerate(answers):
