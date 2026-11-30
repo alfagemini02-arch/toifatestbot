@@ -633,7 +633,7 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
             type="quiz",
             correct_option_id=correct_option_id,
             is_anonymous=False,
-            open_period=seconds,
+            allows_multiple_answers=False,
             explanation=limit_poll_text(title, 200),
         )
     except Exception as exc:  # noqa: BLE001
@@ -805,9 +805,57 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
 
 
 async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
-    # Telegram poll yopilgach oxirgi poll_answer update kelishi uchun juda qisqa
-    # imkon beramiz, lekin foydalanuvchini natija uchun ortiqcha kuttirmaymiz.
-    await asyncio.sleep(seconds + 1)
+    # Pollni Telegram open_period orqali emas, botning o'zi yopadi. Bu ayrim
+    # klientlarda vaqt chegarasida ovoz "aylanib qolishi"ning oldini oladi.
+    await asyncio.sleep(seconds)
+    with SessionLocal() as db:
+        session = db.get(GroupQuizSession, session_id)
+        if not session or session.status != "active" or session.current_index != expected_index:
+            return
+        question = db.scalar(
+            select(GroupQuizQuestion).where(
+                GroupQuizQuestion.session_id == session_id,
+                GroupQuizQuestion.order_index == expected_index + 1,
+            )
+        )
+        if not question or not question.message_id:
+            return
+        chat_id = session.chat_id
+        poll_message_id = question.message_id
+
+    poll_closed = False
+    for close_attempt in range(1, 4):
+        try:
+            await bot_obj.stop_poll(chat_id, poll_message_id)
+            poll_closed = True
+            break
+        except TelegramBadRequest as exc:
+            # Poll oldinroq yopilgan yoki xabar o'chirilgan bo'lsa keyingi
+            # savolga o'tish xavfsiz; bu xatolar qayta urinish bilan tuzalmaydi.
+            logger.info("Guruh quiz polli Telegram tomonidan yopilmadi: session_id=%s error=%s", session_id, exc)
+            poll_closed = True
+            break
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Guruh quiz pollini yopish urinishi bajarilmadi: session_id=%s attempt=%s",
+                session_id,
+                close_attempt,
+                exc_info=True,
+            )
+            if close_attempt < 3:
+                await asyncio.sleep(1)
+
+    if not poll_closed:
+        with SessionLocal() as db:
+            session = db.get(GroupQuizSession, session_id)
+            if session and session.status == "active" and session.current_index == expected_index:
+                session.last_error = "Telegram pollini yopib bo'lmadi; avtomatik qayta uriniladi"
+                db.commit()
+        spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, 3))
+        return
+
+    # Poll yopilishidan sal oldin yuborilgan oxirgi poll_answer bazaga yozilsin.
+    await asyncio.sleep(1)
     should_finish = False
     with SessionLocal() as db:
         session = db.scalar(
