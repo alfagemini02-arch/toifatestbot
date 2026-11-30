@@ -27,11 +27,23 @@ const logoUrl = '/admin/bojxona-logo.png';
 let token = sessionStorage.getItem('admin_token') || '';
 let sourceCache: Source[] = [];
 let parsedImport: ParsedQuestion[] = [];
+let importPreviewPage = 1;
+let importOperationId = '';
+let importResumeKey = '';
 let debounceTimer: number | undefined;
+let searchController: AbortController | null = null;
+let sourceController: AbortController | null = null;
 let selectedQuestionIds = new Set<number>();
 
 function esc(value: unknown): string {
   return String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]!));
+}
+function previewText(value: unknown, maxLength = 500): string {
+  const text = String(value ?? '');
+  return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+}
+function newOperationId(): string {
+  return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 function toast(message: string, type: 'ok' | 'error' = 'ok'): void {
   toastElement.textContent = message; toastElement.className = `toast show ${type}`;
@@ -41,7 +53,19 @@ async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!(options.body instanceof FormData)) headers.set('Content-Type', 'application/json');
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  const response = await fetch(path, { ...options, headers });
+  const controller = new AbortController();
+  const timeoutMs = path.includes('/import/parse') ? 120_000 : 30_000;
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  if (options.signal) options.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  let response: Response;
+  try {
+    response = await fetch(path, { ...options, headers, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Server javobi kutilgan vaqtda kelmadi. Internetni tekshirib, qayta urinib ko‘ring.');
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
   const data = await response.json().catch(() => ({ detail: 'Server javobi noto‘g‘ri' }));
   if (response.status === 401 && path !== '/api/auth/admin/login') { logout(); throw new Error('Sessiya muddati tugagan'); }
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
@@ -153,12 +177,31 @@ async function showSources(): Promise<void> {
   } catch (error) { showError(error); }
 }
 function sourceModal(source?: Source): void {
-  openModal(`<form id="source-form"><h2>${source ? 'Manbani tahrirlash' : 'Yangi manba'}</h2><label>Manba nomi<input name="name" value="${esc(source?.name || '')}" required minlength="2" autofocus></label><div class="modal-actions"><button type="button" class="ghost" data-close>Bekor qilish</button><button class="primary" type="submit">Saqlash</button></div></form>`);
-  document.querySelector<HTMLFormElement>('#source-form')!.addEventListener('submit', async e => { e.preventDefault(); const name = String(new FormData(e.currentTarget as HTMLFormElement).get('name')); try { await api(`/api/admin/sources${source ? `/${source.id}` : ''}`, { method: source ? 'PUT' : 'POST', body: JSON.stringify({ name }) }); closeModal(); toast('✅ Manba saqlandi'); await showSources(); } catch (error) { toast(error instanceof Error ? error.message : String(error), 'error'); } });
+  const draftName = source?.name || localStorage.getItem('admin_source_draft') || '';
+  openModal(`<form id="source-form"><h2>${source ? 'Manbani tahrirlash' : 'Yangi manba'}</h2><label>Manba nomi<input name="name" value="${esc(draftName)}" required minlength="2" autofocus></label><div class="modal-actions"><button type="button" class="ghost" data-close>Bekor qilish</button><button class="primary" type="submit">Saqlash</button></div></form>`);
+  if (!source) document.querySelector<HTMLInputElement>('#source-form input[name=name]')?.addEventListener('input', e => localStorage.setItem('admin_source_draft', (e.currentTarget as HTMLInputElement).value));
+  document.querySelector<HTMLFormElement>('#source-form')!.addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.currentTarget as HTMLFormElement;
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    if (submit.disabled) return;
+    const name = String(new FormData(form).get('name'));
+    submit.disabled = true; submit.textContent = 'Saqlanmoqda…';
+    try {
+      await api(`/api/admin/sources${source ? `/${source.id}` : ''}`, { method: source ? 'PUT' : 'POST', body: JSON.stringify({ name }) });
+      localStorage.removeItem('admin_source_draft'); sourceCache = []; closeModal(); toast('✅ Manba saqlandi'); await showSources();
+    } catch (error) {
+      submit.disabled = false; submit.textContent = 'Saqlash';
+      toast(error instanceof Error ? error.message : String(error), 'error');
+    }
+  });
 }
 async function deleteSource(id: number): Promise<void> { if (!confirm('Manba va undagi barcha savollar o‘chirilsinmi?')) return; try { await api(`/api/admin/sources/${id}`, { method: 'DELETE' }); toast('🗑 Manba o‘chirildi'); await showSources(); } catch (error) { toast(error instanceof Error ? error.message : String(error), 'error'); } }
 
 async function showSource(sourceId: number, page = 1, search = '', pageSize = 20, topic = '', difficulty = '', answerCount = ''): Promise<void> {
+  sourceController?.abort();
+  sourceController = new AbortController();
+  const requestController = sourceController;
   setTitle('Manba savollari', 'Savollarni qidirish va tahrirlash');
   selectedQuestionIds = new Set<number>();
   loading();
@@ -172,9 +215,12 @@ async function showSource(sourceId: number, page = 1, search = '', pageSize = 20
     });
     if (answerCount) params.set('answer_count', answerCount);
     const url = `/api/admin/sources/${sourceId}/questions?${params.toString()}`;
-    const data = await api<any>(url);
+    const data = await api<any>(url, { signal: requestController.signal });
+    if (requestController !== sourceController) return;
     const refresh = () => showSource(sourceId, page, search, pageSize, topic, difficulty, answerCount);
     document.querySelector('#content')!.innerHTML = `<section class="panel"><div class="panel-title"><div><a class="back-link" href="#sources">← Manbalar</a><h2>${esc(data.source.name)}</h2><span>${data.total} ta savol</span></div><div class="toolbar"><button class="secondary compact" id="find-duplicates">Dublikatlar</button><button class="secondary compact" id="source-import">📥 Import</button><button class="secondary compact" id="move-selected" disabled>⇄ Ko‘chirish</button><button class="primary compact" id="new-question">+ Savol qo‘shish</button></div></div><div class="source-filters"><input id="source-search" placeholder="Savol yoki javobdan qidirish…" value="${esc(search)}"><select id="topic-filter"><option value="">Barcha mavzular</option>${(data.filters?.topics || []).map((value: string) => `<option value="${esc(value)}" ${value === topic ? 'selected' : ''}>${esc(value)}</option>`).join('')}</select><select id="difficulty-filter"><option value="">Barcha qiyinliklar</option><option value="easy" ${difficulty === 'easy' ? 'selected' : ''}>Oson</option><option value="medium" ${difficulty === 'medium' ? 'selected' : ''}>O'rtacha</option><option value="hard" ${difficulty === 'hard' ? 'selected' : ''}>Qiyin</option></select><select id="answer-count-filter"><option value="">Variantlar soni</option>${(data.filters?.answer_counts || []).map((value: number) => `<option value="${value}" ${String(value) === answerCount ? 'selected' : ''}>${value} ta variant</option>`).join('')}</select><select id="page-size"><option value="10" ${pageSize === 10 ? 'selected' : ''}>10 ta</option><option value="20" ${pageSize === 20 ? 'selected' : ''}>20 ta</option><option value="50" ${pageSize === 50 ? 'selected' : ''}>50 ta</option><option value="0" ${pageSize === 0 ? 'selected' : ''}>Barchasi</option></select></div><div class="bulk-line"><label><input id="select-page-questions" type="checkbox"> Sahifadagi savollarni tanlash</label><span id="selected-count">0 ta tanlandi</span></div><div class="question-list">${data.items.map((q: Question) => questionCard(q, true)).join('') || '<div class="empty-block">Savollar topilmadi</div>'}</div><div class="pagination"><button class="ghost compact" id="prev-page" ${page <= 1 ? 'disabled' : ''}>← Oldingi</button><span>${page} / ${data.pages}</span><button class="ghost compact" id="next-page" ${page >= data.pages ? 'disabled' : ''}>Keyingi →</button></div></section>`;
+    const cappedOption = document.querySelector<HTMLOptionElement>('#page-size option[value="0"]');
+    if (cappedOption) { cappedOption.value = '100'; cappedOption.textContent = '100 ta'; }
     document.querySelector('#new-question')?.addEventListener('click', () => questionModal(undefined, sourceId));
     document.querySelector('#find-duplicates')?.addEventListener('click', () => showDuplicates(sourceId, refresh));
     document.querySelector('#source-import')?.addEventListener('click', () => { location.hash = `#import?source=${sourceId}`; });
@@ -195,7 +241,7 @@ async function showSource(sourceId: number, page = 1, search = '', pageSize = 20
     ['#topic-filter', '#difficulty-filter', '#answer-count-filter', '#page-size'].forEach(selector => document.querySelector(selector)?.addEventListener('change', rerun));
     document.querySelector('#prev-page')?.addEventListener('click', () => showSource(sourceId, page - 1, search, pageSize, topic, difficulty, answerCount));
     document.querySelector('#next-page')?.addEventListener('click', () => showSource(sourceId, page + 1, search, pageSize, topic, difficulty, answerCount));
-  } catch (error) { showError(error); }
+  } catch (error) { if (!requestController.signal.aborted) showError(error); }
 }
 function questionCard(q: Question, selectable = false): string {
   const correct = q.answers.find(a => a.correct);
@@ -306,7 +352,13 @@ async function questionModal(question?: Question, defaultSourceId?: number, refr
   const editor = document.querySelector('#answer-editor')!; const reindex = () => editor.querySelectorAll<HTMLElement>('.answer-editor-row').forEach((row, i) => { row.querySelector<HTMLInputElement>('input[type=radio]')!.value = String(i); row.querySelector<HTMLElement>('.answer-letter')!.textContent = String.fromCharCode(65 + i); });
   document.querySelector('#add-answer')?.addEventListener('click', () => { const div = document.createElement('div'); div.innerHTML = answerEditorRow({ text: '', correct: false }, editor.children.length); editor.append(div.firstElementChild!); bindAnswerDeletes(); });
   const bindAnswerDeletes = () => document.querySelectorAll<HTMLElement>('[data-remove-answer]').forEach(b => b.onclick = () => { if (editor.children.length <= 2) return toast('Kamida 2 ta variant bo‘lishi kerak', 'error'); b.closest('.answer-editor-row')?.remove(); reindex(); }); bindAnswerDeletes();
-  document.querySelector<HTMLFormElement>('#question-form')!.addEventListener('submit', async e => { e.preventDefault(); const form = new FormData(e.currentTarget as HTMLFormElement); const rows = [...editor.querySelectorAll<HTMLElement>('.answer-editor-row')]; const correctIndex = Number(form.get('correct_index')); const payload = { source_id: Number(form.get('source_id')), question_text: String(form.get('question_text')), topic: String(form.get('topic') || '').trim() || null, difficulty: String(form.get('difficulty') || 'medium'), explanation: String(form.get('explanation') || '').trim() || null, answers: rows.map((row, i) => ({ text: row.querySelector<HTMLInputElement>('input[type=text]')!.value, correct: i === correctIndex })) }; try { await api(`/api/admin/questions${question ? `/${question.id}` : ''}`, { method: question ? 'PUT' : 'POST', body: JSON.stringify(payload) }); closeModal(); toast('✅ Savol saqlandi'); refresh ? await refresh() : await showSource(payload.source_id); } catch (error) { document.querySelector('#question-error')!.textContent = error instanceof Error ? error.message : String(error); } });
+  document.querySelector<HTMLFormElement>('#question-form')!.addEventListener('submit', async e => {
+    e.preventDefault(); const formElement = e.currentTarget as HTMLFormElement; const submit = formElement.querySelector<HTMLButtonElement>('button[type=submit]')!; if (submit.disabled) return;
+    const form = new FormData(formElement); const rows = [...editor.querySelectorAll<HTMLElement>('.answer-editor-row')]; const correctIndex = Number(form.get('correct_index')); const payload = { source_id: Number(form.get('source_id')), question_text: String(form.get('question_text')), topic: String(form.get('topic') || '').trim() || null, difficulty: String(form.get('difficulty') || 'medium'), explanation: String(form.get('explanation') || '').trim() || null, answers: rows.map((row, i) => ({ text: row.querySelector<HTMLInputElement>('input[type=text]')!.value, correct: i === correctIndex })) };
+    submit.disabled = true; submit.textContent = 'Saqlanmoqda…';
+    try { await api(`/api/admin/questions${question ? `/${question.id}` : ''}`, { method: question ? 'PUT' : 'POST', body: JSON.stringify(payload) }); sourceCache = []; closeModal(); toast('✅ Savol saqlandi'); refresh ? await refresh() : await showSource(payload.source_id); }
+    catch (error) { submit.disabled = false; submit.textContent = '💾 Saqlash'; document.querySelector('#question-error')!.textContent = error instanceof Error ? error.message : String(error); }
+  });
 }
 function answerEditorRow(a: Answer, i: number): string { return `<div class="answer-editor-row"><span class="answer-letter">${String.fromCharCode(65 + i)}</span><input type="radio" name="correct_index" value="${i}" ${a.correct ? 'checked' : ''} title="To‘g‘ri javob"><input type="text" value="${esc(a.text)}" placeholder="Javob matni" required><button type="button" class="danger-icon" data-remove-answer>×</button></div>`; }
 
@@ -314,7 +366,7 @@ async function showSearch(): Promise<void> {
   setTitle('Global qidiruv', 'Barcha manbalardan qidirish');
   if (!sourceCache.length) await loadSources();
   document.querySelector('#content')!.innerHTML = `<section class="panel"><div class="panel-title"><div><h2>Barcha savollar bo‘yicha qidiruv</h2><span>Savol va javob matnidan qidiradi</span></div></div><div class="search-grid"><input id="global-q" placeholder="Qidiruv so‘zini kiriting…" autofocus><select id="global-source"><option value="">Barcha manbalar</option>${sourceCache.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div><div id="search-results" class="question-list"><div class="empty-block">Qidiruvni boshlang</div></div></section>`;
-  const run = async () => { const q = document.querySelector<HTMLInputElement>('#global-q')!.value.trim(); const sid = document.querySelector<HTMLSelectElement>('#global-source')!.value; if (!q) return document.querySelector('#search-results')!.innerHTML = '<div class="empty-block">Qidiruvni boshlang</div>'; document.querySelector('#search-results')!.innerHTML = '<div class="loading small"><div class="spinner"></div></div>'; try { const data = await api<any>(`/api/admin/search?q=${encodeURIComponent(q)}${sid ? `&source_id=${sid}` : ''}`); document.querySelector('#search-results')!.innerHTML = data.items.map((item: Question) => questionCard(item)).join('') || '<div class="empty-block">Natija topilmadi</div>'; bindQuestionActions(run); } catch (e) { showError(e, '#search-results'); } };
+  const run = async () => { const q = document.querySelector<HTMLInputElement>('#global-q')!.value.trim(); const sid = document.querySelector<HTMLSelectElement>('#global-source')!.value; if (!q) return document.querySelector('#search-results')!.innerHTML = '<div class="empty-block">Qidiruvni boshlang</div>'; searchController?.abort(); searchController = new AbortController(); const current = searchController; document.querySelector('#search-results')!.innerHTML = '<div class="loading small"><div class="spinner"></div></div>'; try { const data = await api<any>(`/api/admin/search?q=${encodeURIComponent(q)}${sid ? `&source_id=${sid}` : ''}`, { signal: current.signal }); if (current !== searchController) return; document.querySelector('#search-results')!.innerHTML = data.items.map((item: Question) => questionCard(item)).join('') || '<div class="empty-block">Natija topilmadi</div>'; bindQuestionActions(run); } catch (e) { if (!current.signal.aborted) showError(e, '#search-results'); } };
   document.querySelector('#global-q')?.addEventListener('input', () => { clearTimeout(debounceTimer); debounceTimer = window.setTimeout(run, 300); }); document.querySelector('#global-source')?.addEventListener('change', run);
 }
 
@@ -322,11 +374,16 @@ async function showGroups(): Promise<void> {
   setTitle('Guruhlar', 'Telegram guruh quiz ruxsatlari');
   loading();
   try {
-    const [groups, quizzes] = await Promise.all([
+    const [groups, quizzes, diagnostics] = await Promise.all([
       api<TelegramGroup[]>('/api/admin/telegram-groups'),
       api<GroupQuizSession[]>('/api/admin/group-quizzes'),
+      api<any>('/api/admin/diagnostics').catch(() => ({ database: {}, telegram_updates: { pending: '—', processing: '—', failed: '—' }, live_group_quizzes: '—' })),
     ]);
     document.querySelector('#content')!.innerHTML = `<section class="panel"><div class="panel-title"><div><h2>Telegram guruhlar</h2><span>${groups.length} ta guruh</span></div><button class="primary compact" id="new-group">+ Guruh qo‘shish</button></div><div class="empty-block compact-help"><strong>Guruh ID qanday olinadi?</strong><p>Botni guruhga qo‘shing, guruhda <code>/start</code> yozing. Bot ruxsat yo‘q desa, o‘sha xabardagi <code>chat_id</code> ni shu yerga kiriting.</p></div><div class="table-wrap"><table><thead><tr><th>Nomi</th><th>Chat ID</th><th>Ruxsat</th><th>Oxirgi ko‘rindi</th><th>Amallar</th></tr></thead><tbody>${groups.map(group => `<tr><td><strong>${esc(group.title || 'Nomsiz guruh')}</strong><small class="block">Qo‘shilgan: ${new Date(group.created_at).toLocaleString('uz-UZ')}</small></td><td><code>${group.chat_id}</code></td><td><span class="status ${group.is_allowed ? 'active' : 'inactive'}">${group.is_allowed ? 'Ruxsat bor' : 'Yopiq'}</span></td><td>${group.last_seen_at ? new Date(group.last_seen_at).toLocaleString('uz-UZ') : '—'}</td><td class="actions"><button data-edit-group="${group.id}">✏️</button><button class="danger-icon" data-delete-group="${group.id}">🗑</button></td></tr>`).join('') || '<tr><td colspan="5" class="empty-cell">Hali guruh qo‘shilmagan</td></tr>'}</tbody></table></div></section><section class="panel"><div class="panel-title"><div><h2>Hozirgi guruh testlari</h2><span>${quizzes.length} ta jarayon</span></div><button class="secondary compact" id="refresh-quizzes">Yangilash</button></div><div class="table-wrap"><table><thead><tr><th>Test</th><th>Guruh</th><th>Holat</th><th>Savol</th><th>Xato</th><th>Amal</th></tr></thead><tbody>${quizzes.map(quiz => `<tr><td><strong>${esc(quiz.test_name)}</strong><small class="block">${new Date(quiz.started_at).toLocaleString('uz-UZ')}</small></td><td><code>${quiz.chat_id}</code></td><td><span class="status ${quiz.last_error ? 'inactive' : 'active'}">${esc(quiz.status)}</span></td><td>${quiz.current_question}/${quiz.total_questions}</td><td>${quiz.last_error ? `<small>${esc(quiz.last_error.slice(0, 120))}</small>` : '—'}</td><td><button class="danger compact" data-finish-quiz="${quiz.id}">To‘xtatish</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty-cell">Faol guruh testi yo‘q</td></tr>'}</tbody></table></div></section>`;
+    const diagnosticPanel = document.createElement('section');
+    diagnosticPanel.className = 'panel compact-help';
+    diagnosticPanel.innerHTML = `<strong>Server holati</strong><p>Baza ulanishlari: ${diagnostics.database.checked_out ?? '—'}/${diagnostics.database.pool_size ?? '—'} · Telegram navbati: ${diagnostics.telegram_updates.pending} · Ishlanmoqda: ${diagnostics.telegram_updates.processing} · Xatoli: ${diagnostics.telegram_updates.failed} · Faol quiz: ${diagnostics.live_group_quizzes}</p>`;
+    document.querySelector('#content')?.prepend(diagnosticPanel);
     document.querySelector('#refresh-quizzes')?.addEventListener('click', () => showGroups());
     document.querySelectorAll<HTMLElement>('[data-finish-quiz]').forEach(button => button.addEventListener('click', async () => {
       if (!confirm('Quiz to‘xtatilib, mavjud natijalar guruhga yuborilsinmi?')) return;
@@ -450,11 +507,46 @@ async function showTests(): Promise<void> {
   } catch (error) { showError(error); }
 }
 async function testModal(test?: TestItem): Promise<void> {
+  const editingId = test?.id;
+  if (!test) {
+    try {
+      const draft = JSON.parse(localStorage.getItem('admin_test_draft') || 'null');
+      if (draft?.name && Array.isArray(draft.rules)) test = { ...draft, id: 0, total_questions: 0, attempt_count: 0 } as TestItem;
+    } catch { localStorage.removeItem('admin_test_draft'); }
+  }
   if (!sourceCache.length) await loadSources(); const rules = test?.rules.length ? test.rules : [{ source_id: sourceCache[0]?.id, question_count: 1 }];
   openModal(`<form id="test-form" class="wide-modal"><h2>${test ? 'Testni tahrirlash' : 'Yangi test'}</h2><div class="form-grid"><label>Test nomi<input name="name" value="${esc(test?.name || '')}" required></label><label>Test turi<select name="test_mode"><option value="exam" ${test?.test_mode !== 'classifier' ? 'selected' : ''}>Oddiy test</option><option value="classifier" ${test?.test_mode === 'classifier' ? 'selected' : ''}>Savollarni ajratish sinovi</option></select></label><label>Mini App vaqti (daqiqa)<input name="time_limit_minutes" type="number" min="0" max="1440" value="${test?.time_limit_minutes || 0}"></label></div><div class="field-label">Telegram guruh quiz sozlamalari</div><div class="form-grid group-quiz-settings"><label>Har bir savol vaqti (soniya)<input name="group_question_seconds" type="number" min="5" max="600" value="${test?.group_question_seconds ?? 30}" required></label><label>Boshlash uchun ovozlar<input name="group_start_vote_count" type="number" min="1" max="1000" value="${test?.group_start_vote_count ?? 10}" required></label><label>Boshlash ovozi vaqti (soniya)<input name="group_start_vote_seconds" type="number" min="15" max="600" value="${test?.group_start_vote_seconds ?? 120}" required></label><label>To‘xtatish uchun ovozlar<input name="group_stop_vote_count" type="number" min="1" max="1000" value="${test?.group_stop_vote_count ?? 10}" required></label><label>To‘xtatish ovozi vaqti (soniya)<input name="group_stop_vote_seconds" type="number" min="15" max="600" value="${test?.group_stop_vote_seconds ?? 60}" required></label></div><p class="modal-hint">Guruh admini ovoz kutmasdan testni darhol boshlashi yoki to‘xtatishi mumkin.</p><div class="field-label">Manbalar va savollar soni</div><div id="rule-editor">${rules.map((r, i) => testRuleRow(r, i)).join('')}</div><button type="button" class="secondary compact" id="add-rule">+ Manba qo‘shish</button><div class="total-line">Jami: <strong id="test-total">0</strong> ta savol</div><div class="form-error" id="test-error"></div><div class="modal-actions"><button type="button" class="ghost" data-close>Bekor qilish</button><button class="primary" type="submit">💾 Saqlash</button></div></form>`);
+  if (!editingId && test) document.querySelector('#test-form h2')!.textContent = 'Yangi test (qoralama yoki nusxa)';
+  if (editingId && test) {
+    const sourceTest = test;
+    const copyButton = document.createElement('button'); copyButton.type = 'button'; copyButton.className = 'secondary'; copyButton.textContent = '📋 Nusxa yaratish';
+    document.querySelector('#test-form .modal-actions')?.prepend(copyButton);
+    copyButton.addEventListener('click', () => testModal({ ...sourceTest, id: 0, name: `${sourceTest.name} — nusxa` }));
+  }
   const editor = document.querySelector('#rule-editor')!; const recalc = () => document.querySelector('#test-total')!.textContent = String([...editor.querySelectorAll<HTMLInputElement>('input[type=number]')].reduce((s, e) => s + Number(e.value || 0), 0)); const bind = () => { editor.querySelectorAll('input,select').forEach(el => el.addEventListener('input', recalc)); editor.querySelectorAll<HTMLElement>('[data-remove-rule]').forEach(b => b.onclick = () => { if (editor.children.length <= 1) return toast('Kamida bitta manba bo‘lishi kerak', 'error'); b.closest('.rule-row')?.remove(); recalc(); }); }; bind(); recalc();
-  document.querySelector('#add-rule')?.addEventListener('click', () => { const div = document.createElement('div'); div.innerHTML = testRuleRow({ source_id: sourceCache[0]?.id, question_count: 1 }, editor.children.length); editor.append(div.firstElementChild!); bind(); recalc(); });
-  document.querySelector<HTMLFormElement>('#test-form')!.addEventListener('submit', async e => { e.preventDefault(); const form = new FormData(e.currentTarget as HTMLFormElement); const payload = { name: String(form.get('name')), test_mode: String(form.get('test_mode')), time_limit_minutes: Number(form.get('time_limit_minutes')), group_question_seconds: Number(form.get('group_question_seconds')), group_start_vote_count: Number(form.get('group_start_vote_count')), group_start_vote_seconds: Number(form.get('group_start_vote_seconds')), group_stop_vote_count: Number(form.get('group_stop_vote_count')), group_stop_vote_seconds: Number(form.get('group_stop_vote_seconds')), is_active: true, rules: [...editor.querySelectorAll<HTMLElement>('.rule-row')].map(row => ({ source_id: Number(row.querySelector('select')!.value), question_count: Number(row.querySelector('input')!.value) })) }; try { await api(`/api/admin/tests${test ? `/${test.id}` : ''}`, { method: test ? 'PUT' : 'POST', body: JSON.stringify(payload) }); closeModal(); toast('✅ Test saqlandi'); showTests(); } catch (error) { showFormError('#test-error', error); } });
+  const persistTestDraft = () => {
+    if (editingId) return;
+    const form = new FormData(document.querySelector<HTMLFormElement>('#test-form')!);
+    localStorage.setItem('admin_test_draft', JSON.stringify({ name: String(form.get('name')), test_mode: String(form.get('test_mode')), time_limit_minutes: Number(form.get('time_limit_minutes')), group_question_seconds: Number(form.get('group_question_seconds')), group_start_vote_count: Number(form.get('group_start_vote_count')), group_start_vote_seconds: Number(form.get('group_start_vote_seconds')), group_stop_vote_count: Number(form.get('group_stop_vote_count')), group_stop_vote_seconds: Number(form.get('group_stop_vote_seconds')), is_active: true, rules: [...editor.querySelectorAll<HTMLElement>('.rule-row')].map(row => ({ source_id: Number(row.querySelector('select')!.value), question_count: Number(row.querySelector('input')!.value) })) }));
+  };
+  document.querySelector('#test-form')?.addEventListener('input', persistTestDraft);
+  document.querySelector('#add-rule')?.addEventListener('click', () => { const div = document.createElement('div'); div.innerHTML = testRuleRow({ source_id: sourceCache[0]?.id, question_count: 1 }, editor.children.length); editor.append(div.firstElementChild!); bind(); recalc(); persistTestDraft(); });
+  document.querySelector<HTMLFormElement>('#test-form')!.addEventListener('submit', async e => {
+    e.preventDefault();
+    const formElement = e.currentTarget as HTMLFormElement;
+    const submit = formElement.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    if (submit.disabled) return;
+    const form = new FormData(formElement);
+    const payload = { name: String(form.get('name')), test_mode: String(form.get('test_mode')), time_limit_minutes: Number(form.get('time_limit_minutes')), group_question_seconds: Number(form.get('group_question_seconds')), group_start_vote_count: Number(form.get('group_start_vote_count')), group_start_vote_seconds: Number(form.get('group_start_vote_seconds')), group_stop_vote_count: Number(form.get('group_stop_vote_count')), group_stop_vote_seconds: Number(form.get('group_stop_vote_seconds')), is_active: true, rules: [...editor.querySelectorAll<HTMLElement>('.rule-row')].map(row => ({ source_id: Number(row.querySelector('select')!.value), question_count: Number(row.querySelector('input')!.value) })) };
+    localStorage.setItem('admin_test_draft', JSON.stringify(payload));
+    submit.disabled = true; submit.textContent = 'Saqlanmoqda…';
+    try {
+      await api(`/api/admin/tests${editingId ? `/${editingId}` : ''}`, { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+      localStorage.removeItem('admin_test_draft'); sourceCache = []; closeModal(); toast('✅ Test saqlandi'); await showTests();
+    } catch (error) {
+      submit.disabled = false; submit.textContent = '💾 Saqlash'; showFormError('#test-error', error);
+    }
+  });
 }
 function testRuleRow(rule: TestRule, i: number): string { return `<div class="rule-row"><select>${sourceCache.map(s => `<option value="${s.id}" ${s.id === rule.source_id ? 'selected' : ''}>${esc(s.name)} (${s.question_count})</option>`).join('')}</select><input type="number" min="1" max="500" value="${rule.question_count}" required><span>ta</span><button type="button" class="danger-icon" data-remove-rule>×</button></div>`; }
 
@@ -463,12 +555,47 @@ async function showImport(): Promise<void> {
   const query = new URLSearchParams(location.hash.split('?')[1] || ''); const selected = query.get('source') || '';
   document.querySelector('#content')!.innerHTML = `<section class="panel"><div class="panel-title"><div><h2>Savollarni import qilish</h2><span>Avval preview, keyin tasdiqlash</span></div></div><form id="import-form" class="import-form"><div class="form-grid"><label>Manba<select name="source_id"><option value="">Yangi manba yaratiladi</option>${sourceCache.map(s => `<option value="${s.id}" ${String(s.id) === selected ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label><label>Yangi manba nomi<input name="new_source_name" placeholder="Masalan: TIF 2026"></label></div><label>.db import rejimi<select name="db_mode"><option value="single">Bitta manbaga qo‘shish</option><option value="full">Manbalari bilan to‘liq import</option></select></label><label class="drop-zone" id="drop-zone"><input name="file" type="file" accept=".txt,.docx,.db,.sqlite,.sqlite3" required><span>📄</span><strong>Faylni tanlang yoki shu yerga tashlang</strong><small>Eng ko‘pi 20 MB</small></label><button class="primary" type="submit">🔎 Faylni tahlil qilish</button></form><div id="import-preview"></div></section>`;
   document.querySelector<HTMLInputElement>('input[type=file]')!.addEventListener('change', e => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) document.querySelector('#drop-zone strong')!.textContent = f.name; });
-  document.querySelector<HTMLFormElement>('#import-form')!.addEventListener('submit', async e => { e.preventDefault(); const fd = new FormData(e.currentTarget as HTMLFormElement); const sourceId = fd.get('source_id'); if (!sourceId) fd.delete('source_id'); try { document.querySelector('#import-preview')!.innerHTML = '<div class="loading"><div class="spinner"></div><p>Tahlil qilinmoqda…</p></div>'; const result = await api<any>('/api/admin/import/parse', { method: 'POST', body: fd }); parsedImport = result.parsed; renderImportPreview(result.stats, fd); } catch (error) { showError(error, '#import-preview'); } });
+  document.querySelector<HTMLFormElement>('#import-form')!.addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.currentTarget as HTMLFormElement;
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    if (submit.disabled) return;
+    const fd = new FormData(form); const sourceId = fd.get('source_id'); if (!sourceId) fd.delete('source_id');
+    submit.disabled = true; submit.textContent = 'Tahlil qilinmoqda…';
+    try {
+      document.querySelector('#import-preview')!.innerHTML = '<div class="loading"><div class="spinner"></div><p>Tahlil qilinmoqda…</p></div>';
+      const result = await api<any>('/api/admin/import/parse', { method: 'POST', body: fd });
+      parsedImport = result.parsed; importPreviewPage = 1;
+      const selectedFile = fd.get('file') as File | null;
+      importResumeKey = selectedFile ? `admin_import_${selectedFile.name}_${selectedFile.size}_${selectedFile.lastModified}_${fd.get('source_id') || ''}_${fd.get('new_source_name') || ''}_${fd.get('db_mode') || ''}` : '';
+      importOperationId = (importResumeKey && localStorage.getItem(importResumeKey)) || newOperationId();
+      if (importResumeKey) localStorage.setItem(importResumeKey, importOperationId);
+      renderImportPreview(result.stats, fd);
+    } catch (error) {
+      showError(error, '#import-preview');
+    } finally {
+      submit.disabled = false; submit.textContent = '🔎 Faylni tahlil qilish';
+    }
+  });
 }
 function renderImportPreview(stats: any, formData: FormData): void {
   const preview = document.querySelector('#import-preview')!;
-  preview.innerHTML = `<div class="import-stats"><span>Jami <strong>${stats.total}</strong></span><span class="good">Yaroqli <strong>${stats.valid}</strong></span><span class="bad">Muammoli <strong>${stats.problematic}</strong></span><span>Takroriy <strong>${stats.duplicates_in_database + stats.duplicates_in_file}</strong></span></div><div class="preview-actions"><label><input id="skip-duplicates" type="checkbox" checked> Takroriylarni tashlab ketish</label><button class="primary compact" id="commit-import">✅ Importni tasdiqlash</button></div><div id="import-progress"></div><div class="preview-list">${parsedImport.map((q, i) => `<article class="preview-item ${q.valid ? '' : 'invalid'}"><div><strong>${i + 1}. ${esc(q.question)}</strong><small>${q.source_name ? `[${esc(q.source_name)}] · ` : ''}${q.answers.length} ta variant · ${q.answers.find(a => a.correct) ? `To‘g‘ri: ${esc(q.answers.find(a => a.correct)!.text)}` : 'To‘g‘ri javob yo‘q'}</small>${q.problems.length ? `<em>${esc(q.problems.join('; '))}</em>` : ''}${q.duplicate_in_database || q.duplicate_in_file ? '<em>Takroriy savol</em>' : ''}</div><span>${q.valid ? '✅' : '⚠️'}</span></article>`).join('')}</div>`;
+  const pageSize = 100;
+  const pages = Math.max(1, Math.ceil(parsedImport.length / pageSize));
+  importPreviewPage = Math.min(Math.max(1, importPreviewPage), pages);
+  const start = (importPreviewPage - 1) * pageSize;
+  const visible = parsedImport.slice(start, start + pageSize);
+  preview.innerHTML = `<div class="import-stats"><span>Jami <strong>${stats.total}</strong></span><span class="good">Yaroqli <strong>${stats.valid}</strong></span><span class="bad">Muammoli <strong>${stats.problematic}</strong></span><span>Takroriy <strong>${stats.duplicates_in_database + stats.duplicates_in_file}</strong></span></div><div class="preview-actions"><label><input id="skip-duplicates" type="checkbox" checked> Takroriylarni tashlab ketish</label><div class="actions"><button class="secondary compact" id="export-import-errors" type="button">⚠️ Xatolarni yuklash</button><button class="primary compact" id="commit-import">✅ Importni tasdiqlash</button></div></div><div id="import-progress"></div><div class="preview-list">${visible.map((q, offset) => `<article class="preview-item ${q.valid ? '' : 'invalid'}"><div><strong>${start + offset + 1}. ${esc(previewText(q.question))}</strong><small>${q.source_name ? `[${esc(previewText(q.source_name, 100))}] · ` : ''}${q.answers.length} ta variant · ${q.answers.find(a => a.correct) ? `To‘g‘ri: ${esc(previewText(q.answers.find(a => a.correct)!.text, 200))}` : 'To‘g‘ri javob yo‘q'}</small>${q.problems.length ? `<em>${esc(q.problems.join('; '))}</em>` : ''}${q.duplicate_in_database || q.duplicate_in_file ? '<em>Takroriy savol</em>' : ''}</div><span>${q.valid ? '✅' : '⚠️'}</span></article>`).join('')}</div><div class="pagination"><button class="ghost compact" id="import-prev" ${importPreviewPage <= 1 ? 'disabled' : ''}>← Oldingi</button><span>${importPreviewPage} / ${pages}</span><button class="ghost compact" id="import-next" ${importPreviewPage >= pages ? 'disabled' : ''}>Keyingi →</button></div>`;
   document.querySelector('#commit-import')?.addEventListener('click', () => commitImportWithProgress(formData));
+  document.querySelector('#import-prev')?.addEventListener('click', () => { importPreviewPage -= 1; renderImportPreview(stats, formData); });
+  document.querySelector('#import-next')?.addEventListener('click', () => { importPreviewPage += 1; renderImportPreview(stats, formData); });
+  document.querySelector('#export-import-errors')?.addEventListener('click', () => {
+    const rows = parsedImport.map((item, index) => ({ item, index })).filter(({ item }) => !item.valid || item.problems.length);
+    if (!rows.length) return toast('Muammoli savollar topilmadi');
+    const text = rows.map(({ item, index }) => `${index + 1}. ${item.question}\nSabab: ${item.problems.join('; ') || 'Format noto‘g‘ri'}`).join('\n\n');
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    const link = document.createElement('a'); link.href = url; link.download = 'import-xatolari.txt'; link.click(); URL.revokeObjectURL(url);
+  });
 }
 function renderImportProgress(done: number, total: number, added: number, skipped: number, active = true): void {
   const percent = total ? Math.round(done * 100 / total) : 100;
@@ -484,23 +611,39 @@ async function commitImportWithProgress(formData: FormData): Promise<void> {
   const dbMode = formData.get('db_mode');
   const newName = String(formData.get('new_source_name') || '');
   const chunkSize = 100;
+  const validQuestions = parsedImport.filter(question => question.valid);
+  const invalidCount = parsedImport.length - validQuestions.length;
+  if (!importOperationId) importOperationId = newOperationId();
   let added = 0;
-  let skipped = 0;
-  let processed = 0;
+  let skipped = invalidCount;
+  let processed = invalidCount;
   if (button) { button.disabled = true; button.textContent = 'Import qilinmoqda...'; }
   skipInput.disabled = true;
-  renderImportProgress(0, parsedImport.length, 0, 0);
+  renderImportProgress(processed, parsedImport.length, 0, skipped);
   try {
-    for (let index = 0; index < parsedImport.length; index += chunkSize) {
-      const chunk = parsedImport.slice(index, index + chunkSize);
+    for (let index = 0; index < validQuestions.length; index += chunkSize) {
+      const chunk = validQuestions.slice(index, index + chunkSize);
       const payload = {
+        operation_id: importOperationId,
+        chunk_index: Math.floor(index / chunkSize),
         source_id: sourceId ? Number(sourceId) : null,
         new_source_name: newName || null,
         create_sources_from_file: dbMode === 'full',
         skip_duplicates: skipInput.checked,
         questions: chunk,
       };
-      const result = await api<any>('/api/admin/import/commit', { method: 'POST', body: JSON.stringify(payload) });
+      let result: any = null;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          result = await api<any>('/api/admin/import/commit', { method: 'POST', body: JSON.stringify(payload) });
+          break;
+        } catch (error) {
+          if (attempt === 3) throw error;
+          renderImportProgress(processed, parsedImport.length, added, skipped);
+          await new Promise(resolve => window.setTimeout(resolve, attempt * 1000));
+        }
+      }
+      if (!result) throw new Error('Import qismi server tomonidan tasdiqlanmadi');
       added += Number(result.added || 0);
       skipped += Number(result.skipped || 0);
       processed += chunk.length;
@@ -508,6 +651,8 @@ async function commitImportWithProgress(formData: FormData): Promise<void> {
       await new Promise(resolve => window.setTimeout(resolve, 80));
     }
     renderImportProgress(parsedImport.length, parsedImport.length, added, skipped, false);
+    if (importResumeKey) localStorage.removeItem(importResumeKey);
+    sourceCache = [];
     toast(`✅ ${added} ta qo‘shildi, ${skipped} ta o‘tkazib yuborildi`);
     window.setTimeout(() => showImport(), 900);
   } catch (error) {
