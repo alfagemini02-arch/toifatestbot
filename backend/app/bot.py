@@ -70,6 +70,7 @@ router = Router()
 resolved_bot_username = settings.bot_username.lstrip("@").casefold()
 bot_username_confirmed = False
 background_tasks: set[asyncio.Task] = set()
+group_quiz_advance_tasks: dict[tuple[int, int], asyncio.Task] = {}
 queued_update_ids: set[int] = set()
 telegram_chat_locks: dict[int, asyncio.Lock] = {}
 group_quiz_result_locks: dict[int, asyncio.Lock] = {}
@@ -93,6 +94,23 @@ def _background_done(task: asyncio.Task) -> None:
         task.result()
     except Exception:  # noqa: BLE001
         logger.exception("Telegram fon vazifasida xatolik")
+
+
+def schedule_group_quiz_advance(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> asyncio.Task:
+    """Bitta sessiya/savol uchun faqat bitta o'tish taymerini ishlatadi."""
+    key = (session_id, expected_index)
+    existing = group_quiz_advance_tasks.get(key)
+    if existing and not existing.done():
+        return existing
+    task = spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, max(0, seconds)))
+    group_quiz_advance_tasks[key] = task
+
+    def forget(finished: asyncio.Task) -> None:
+        if group_quiz_advance_tasks.get(key) is finished:
+            group_quiz_advance_tasks.pop(key, None)
+
+    task.add_done_callback(forget)
+    return task
 
 
 def _store_telegram_update(update_data: dict) -> tuple[int | None, bool]:
@@ -727,7 +745,7 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
         except Exception:  # noqa: BLE001
             pass
         return
-    spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, seconds))
+    schedule_group_quiz_advance(bot_obj, session_id, expected_index, seconds)
     try:
         await update_group_quiz_status(bot_obj, session_id)
     except Exception:  # noqa: BLE001
@@ -859,9 +877,11 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
 
 
 async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
-    # Telegram taymerni ko'rsatadi; server taymeri uzilishdan tiklash va
-    # keyingi savolga ishonchli o'tish uchun zaxira nazorat bo'lib qoladi.
-    await asyncio.sleep(seconds)
+    # `open_period` tugaganda Telegram pollni o'zi yopadi. Uni yana stop_poll
+    # bilan yopishga urinish "poll can't be stopped" qaytarib, eski kodda
+    # cheksiz retry vazifalarini yaratgan. Server faqat deadline'dan keyin
+    # holatni keyingi savolga o'tkazadi.
+    await asyncio.sleep(max(0, seconds))
     with SessionLocal() as db:
         session = db.get(GroupQuizSession, session_id)
         if not session or session.status != "active" or session.current_index != expected_index:
@@ -874,41 +894,6 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
         )
         if not question or not question.message_id:
             return
-        chat_id = session.chat_id
-        poll_message_id = question.message_id
-
-    poll_closed = False
-    for close_attempt in range(1, 4):
-        try:
-            await bot_obj.stop_poll(chat_id, poll_message_id)
-            poll_closed = True
-            break
-        except TelegramBadRequest as exc:
-            error_text = str(exc).casefold()
-            if any(marker in error_text for marker in ("poll has already been closed", "message to stop poll not found", "message not found")):
-                poll_closed = True
-                break
-            logger.warning("Guruh quiz pollini yopish rad etildi: session_id=%s error=%s", session_id, exc)
-            if close_attempt < 3:
-                await asyncio.sleep(1)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Guruh quiz pollini yopish urinishi bajarilmadi: session_id=%s attempt=%s",
-                session_id,
-                close_attempt,
-                exc_info=True,
-            )
-            if close_attempt < 3:
-                await asyncio.sleep(1)
-
-    if not poll_closed:
-        with SessionLocal() as db:
-            session = db.get(GroupQuizSession, session_id)
-            if session and session.status == "active" and session.current_index == expected_index:
-                session.last_error = "Telegram pollini yopib bo'lmadi; avtomatik qayta uriniladi"
-                db.commit()
-        spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, 3))
-        return
 
     # Poll yopilishidan sal oldin yuborilgan oxirgi poll_answer bazaga yozilsin.
     await asyncio.sleep(1)
@@ -935,11 +920,14 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
         if next_index >= session.total_questions:
             session.status = "stopping"
             session.finished_at = utcnow()
+            session.question_deadline = None
+            session.last_error = None
             db.commit()
             should_finish = True
         else:
             session.current_index = next_index
             session.question_deadline = None
+            session.last_error = None
             if session.pause_requested:
                 session.pause_requested = False
                 session.status = "paused"
@@ -2288,7 +2276,7 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
         elif action == "send":
             spawn_background(send_group_quiz_question(bot_obj, session_id))
         elif action == "advance":
-            spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, seconds))
+            schedule_group_quiz_advance(bot_obj, session_id, expected_index, seconds)
         elif action == "stop_vote":
             spawn_background(expire_stop_vote(bot_obj, session_id, seconds))
     for chat_id in cancelled_start_chats:
@@ -2348,7 +2336,7 @@ async def group_quiz_watchdog(bot_obj: Bot) -> None:
                 if status == "stopping":
                     spawn_background(send_group_quiz_results(bot_obj, session_id))
                 else:
-                    spawn_background(advance_group_quiz_later(bot_obj, session_id, current_index, 0))
+                    schedule_group_quiz_advance(bot_obj, session_id, current_index, 0)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
