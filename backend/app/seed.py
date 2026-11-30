@@ -15,6 +15,8 @@ from .models import (
     Attempt,
     AttemptResultCache,
     DailyTestStat,
+    GroupQuizSession,
+    ImportChunkReceipt,
     Question,
     Source,
     TelegramUpdateReceipt,
@@ -90,8 +92,17 @@ def cleanup_transient_data() -> None:
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
         db.execute(delete(AttemptResultCache).where(AttemptResultCache.expires_at < now))
-        db.execute(delete(Attempt).where(Attempt.started_at < now - timedelta(hours=24)))
+        # Vaqtsiz testni bir kundan ko'proq davom ettirgan foydalanuvchining
+        # urinishini erta o'chirmaslik; tashlab ketilgan urinishlar 7 kun saqlanadi.
+        db.execute(delete(Attempt).where(Attempt.started_at < now - timedelta(days=7)))
         db.execute(delete(TelegramUpdateReceipt).where(TelegramUpdateReceipt.created_at < now - timedelta(days=7)))
+        db.execute(delete(ImportChunkReceipt).where(ImportChunkReceipt.created_at < now - timedelta(days=7)))
+        db.execute(
+            delete(GroupQuizSession).where(
+                GroupQuizSession.status.in_(("finished", "cancelled")),
+                GroupQuizSession.updated_at < now - timedelta(days=7),
+            )
+        )
         db.execute(delete(TestAttemptStat).where(TestAttemptStat.finished_at < now - timedelta(days=365)))
         db.commit()
 
@@ -149,6 +160,12 @@ def _run_lightweight_migrations() -> None:
                 db.commit()
         with engine.begin() as connection:
             connection.execute(text("CREATE INDEX IF NOT EXISTS idx_question_source_normalized ON source_questions (source_id, normalized_key)"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS idx_question_source_topic ON source_questions (source_id, topic)"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS idx_question_source_difficulty ON source_questions (source_id, difficulty)"))
+
+    if "telegram_update_receipts" in table_names:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE INDEX IF NOT EXISTS idx_telegram_update_status_updated ON telegram_update_receipts (status, updated_at)"))
 
     if "tests" in table_names:
         existing_tests = {column["name"] for column in inspector.get_columns("tests")}
@@ -178,8 +195,12 @@ def _run_lightweight_migrations() -> None:
             "stop_vote_deadline": timestamp_type,
             "stop_vote_message_id": "BIGINT",
             "status_message_id": "BIGINT",
+            "question_deadline": timestamp_type,
+            "pause_requested": "BOOLEAN NOT NULL DEFAULT FALSE" if engine.dialect.name == "postgresql" else "BOOLEAN NOT NULL DEFAULT 0",
             "result_snapshot": json_type,
             "result_attempts": "INTEGER NOT NULL DEFAULT 0",
+            "result_message_id": "BIGINT",
+            "result_delivered_at": timestamp_type,
             "last_error": "TEXT",
             "updated_at": timestamp_type,
         }
@@ -188,9 +209,7 @@ def _run_lightweight_migrations() -> None:
                 if column_name not in existing_sessions:
                     connection.execute(text(f"ALTER TABLE group_quiz_sessions ADD COLUMN {column_name} {column_type}"))
             connection.execute(text("CREATE INDEX IF NOT EXISTS idx_group_quiz_chat_status ON group_quiz_sessions (chat_id, status)"))
-
-            # Old completed process rows are not needed for statistics or future quizzes.
-            connection.execute(text("DELETE FROM group_quiz_sessions WHERE status IN ('finished', 'cancelled')"))
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_group_quiz_sessions_question_deadline ON group_quiz_sessions (question_deadline)"))
 
     if "group_quiz_questions" in table_names:
         existing_group_questions = {column["name"] for column in inspector.get_columns("group_quiz_questions")}

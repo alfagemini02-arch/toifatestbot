@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
+from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +14,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import ORJSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from .api_admin import router as admin_router
 from .api_auth import router as auth_router
@@ -41,7 +43,7 @@ async def maintenance_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ANN201, ARG001
-    initialize_database()
+    await asyncio.to_thread(initialize_database)
     await setup_bot()
     maintenance_task = asyncio.create_task(maintenance_loop())
     try:
@@ -78,17 +80,30 @@ app.include_router(user_router)
 app.include_router(admin_router)
 
 
+@app.exception_handler(SQLAlchemyError)
+async def database_error_handler(request: Request, exc: SQLAlchemyError) -> ORJSONResponse:
+    logger.error(
+        "Baza amali bajarilmadi: %s %s",
+        request.method,
+        request.url.path,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return ORJSONResponse(status_code=503, content={"detail": "Ma'lumotlar bazasi vaqtincha band. Bir ozdan keyin qayta urinib ko‘ring."})
+
+
 @app.middleware("http")
 async def uptime_head_middleware(request: Request, call_next):  # noqa: ANN001, ANN201
-    if request.method == "HEAD" and request.url.path in {"/", "/health", "/api/health"}:
+    if request.method == "HEAD" and request.url.path in {"/", "/health"}:
         return Response(status_code=200)
     started_at = perf_counter()
+    request_id = request.headers.get("X-Request-ID") or uuid4().hex[:16]
     response = await call_next(request)
     elapsed_ms = round((perf_counter() - started_at) * 1000)
     path = request.url.path
     response.headers["Server-Timing"] = f"app;dur={elapsed_ms}"
+    response.headers["X-Request-ID"] = request_id
     if elapsed_ms >= 2000:
-        logger.warning("Sekin HTTP so'rov: %s %s status=%s duration_ms=%s", request.method, path, response.status_code, elapsed_ms)
+        logger.warning("Sekin HTTP so'rov: request_id=%s %s %s status=%s duration_ms=%s", request_id, request.method, path, response.status_code, elapsed_ms)
     if "/assets/" in path:
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     elif path.endswith((".png", ".jpg", ".webp", ".woff2")):

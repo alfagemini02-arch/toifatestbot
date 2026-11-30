@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile, ZipFile
 
 from docx import Document
 
@@ -62,9 +63,15 @@ def validate_question(item: ParsedQuestion) -> ParsedQuestion:
     problems: list[str] = []
     if not item.question:
         problems.append("Savol matni bo'sh")
+    elif len(item.question) > 20_000:
+        problems.append("Savol matni 20 000 belgidan uzun")
     item.answers = [answer for answer in item.answers if answer.text]
     if len(item.answers) < 2:
         problems.append("Javob variantlari 2 tadan kam")
+    if len(item.answers) > 20:
+        problems.append("Javob variantlari 20 tadan ko'p")
+    if any(len(answer.text) > 5_000 for answer in item.answers):
+        problems.append("Javob varianti 5 000 belgidan uzun")
     correct_count = sum(1 for answer in item.answers if answer.correct)
     if correct_count != 1:
         problems.append(f"To'g'ri javoblar soni {correct_count} ta")
@@ -150,6 +157,13 @@ def parse_txt(content: bytes) -> list[ParsedQuestion]:
 
 
 def parse_docx(content: bytes) -> list[ParsedQuestion]:
+    try:
+        with ZipFile(BytesIO(content)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 5_000 or sum(entry.file_size for entry in entries) > 50 * 1024 * 1024:
+                raise ValueError("DOCX ichki hajmi juda katta")
+    except BadZipFile as exc:
+        raise ValueError("DOCX fayl buzilgan yoki noto'g'ri formatda") from exc
     document = Document(BytesIO(content))
     if document.tables:
         blocks: list[list[str]] = []
@@ -197,6 +211,10 @@ def parse_db(content: bytes, mode: str = "single") -> list[ParsedQuestion]:
             if has_sources:
                 for row in connection.execute("SELECT id, name FROM sources"):
                     source_map[int(row["id"])] = str(row["name"])
+
+            question_total = int(connection.execute("SELECT COUNT(*) FROM source_questions").fetchone()[0])
+            if question_total > 5_000:
+                raise ValueError("Bitta importda eng ko‘pi 5 000 ta savol bo‘lishi mumkin")
 
             questions = connection.execute(
                 "SELECT id, source_id, question_text FROM source_questions ORDER BY id"

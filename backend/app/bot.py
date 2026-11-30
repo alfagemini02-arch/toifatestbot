@@ -61,7 +61,7 @@ settings = get_settings()
 TASHKENT = ZoneInfo("Asia/Tashkent")
 GROUP_CHAT_TYPES = {"group", "supergroup"}
 GROUP_QUIZ_MAX_TESTS = 25
-GROUP_QUIZ_LIVE_STATUSES = ("pending_start", "starting", "active", "stopping")
+GROUP_QUIZ_LIVE_STATUSES = ("pending_start", "starting", "active", "paused", "stopping")
 TELEGRAM_ALLOWED_UPDATES = ["message", "callback_query", "poll_answer", "my_chat_member"]
 
 bot: Bot | None = None
@@ -73,6 +73,9 @@ background_tasks: set[asyncio.Task] = set()
 queued_update_ids: set[int] = set()
 telegram_chat_locks: dict[int, asyncio.Lock] = {}
 group_quiz_result_locks: dict[int, asyncio.Lock] = {}
+telegram_chat_lock_users: dict[int, int] = {}
+group_quiz_result_lock_users: dict[int, int] = {}
+telegram_update_slots = asyncio.Semaphore(8)
 
 
 def spawn_background(coro) -> asyncio.Task:  # noqa: ANN001
@@ -120,12 +123,17 @@ async def queue_telegram_update(update_data: dict) -> None:
     if update_id is None:
         spawn_background(process_update(update_data))
         return
-    if should_process and update_id not in queued_update_ids:
+    if should_process and update_id not in queued_update_ids and len(queued_update_ids) < 200:
         queued_update_ids.add(update_id)
         spawn_background(process_stored_update(update_id))
 
 
 async def process_stored_update(update_id: int) -> None:
+    async with telegram_update_slots:
+        await _process_stored_update(update_id)
+
+
+async def _process_stored_update(update_id: int) -> None:
     try:
         with SessionLocal() as db:
             receipt = db.scalar(select(TelegramUpdateReceipt).where(TelegramUpdateReceipt.update_id == update_id).with_for_update())
@@ -143,8 +151,17 @@ async def process_stored_update(update_id: int) -> None:
             chat_id = chat_data.get("id") if isinstance(chat_data, dict) else None
             if isinstance(chat_id, int):
                 lock = telegram_chat_locks.setdefault(chat_id, asyncio.Lock())
-                async with lock:
-                    await process_update(payload)
+                telegram_chat_lock_users[chat_id] = telegram_chat_lock_users.get(chat_id, 0) + 1
+                try:
+                    async with lock:
+                        await process_update(payload)
+                finally:
+                    remaining_users = telegram_chat_lock_users.get(chat_id, 1) - 1
+                    if remaining_users <= 0:
+                        telegram_chat_lock_users.pop(chat_id, None)
+                        telegram_chat_locks.pop(chat_id, None)
+                    else:
+                        telegram_chat_lock_users[chat_id] = remaining_users
             else:
                 await process_update(payload)
         except asyncio.CancelledError:
@@ -164,7 +181,7 @@ async def process_stored_update(update_id: int) -> None:
                     db.commit()
             if attempt < 5:
                 await asyncio.sleep(min(60, 2**attempt))
-                await process_stored_update(update_id)
+                await _process_stored_update(update_id)
             return
         with SessionLocal() as db:
             receipt = db.get(TelegramUpdateReceipt, update_id)
@@ -193,7 +210,7 @@ async def recover_telegram_updates() -> None:
                     )
                 )
                 .order_by(TelegramUpdateReceipt.update_id)
-                .limit(500)
+                .limit(200)
             )
         )
         if update_ids:
@@ -213,9 +230,21 @@ async def recover_telegram_updates() -> None:
             )
             db.commit()
     for update_id in update_ids:
-        if update_id not in queued_update_ids:
+        if update_id not in queued_update_ids and len(queued_update_ids) < 200:
             queued_update_ids.add(update_id)
             spawn_background(process_stored_update(update_id))
+
+
+async def telegram_recovery_loop() -> None:
+    """Restart va vaqtinchalik xatolardan qolgan update'larni muntazam qayta oladi."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await recover_telegram_updates()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("Telegram update navbatini tiklash bajarilmadi")
 
 
 class Registration(StatesGroup):
@@ -370,7 +399,13 @@ def active_group_or_none(chat_id: int, title: str | None = None) -> TelegramGrou
 
 
 async def user_can_manage_group_quiz(message: Message | None, user_id: int | None) -> bool:
-    if not message or not user_id:
+    if not message:
+        return False
+    # Telegramda "anonim admin" nomidan yuborilgan xabarda from_user adminning
+    # o'zi bo'lmaydi; sender_chat aynan shu guruh bo'lsa, bu admin xabari.
+    if message.sender_chat and message.sender_chat.id == message.chat.id:
+        return True
+    if not user_id:
         return False
     if is_admin(user_id):
         return True
@@ -398,10 +433,17 @@ def group_vote_keyboard(session_id: int, vote_type: str, count: int, required: i
     )
 
 
-def group_quiz_status_keyboard(session_id: int) -> InlineKeyboardMarkup:
+def group_quiz_status_keyboard(session_id: int, status: str, pause_requested: bool = False) -> InlineKeyboardMarkup:
+    if status == "paused":
+        pause_text = "▶️ Admin: davom ettirish"
+    elif pause_requested:
+        pause_text = "↩️ Pauzani bekor qilish"
+    else:
+        pause_text = "⏸ Admin: pauza"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔄 Holatni yangilash", callback_data=f"gquiz:status:{session_id}")],
+            [InlineKeyboardButton(text=pause_text, callback_data=f"gquiz:pause:{session_id}")],
             [InlineKeyboardButton(text="🛑 Admin: to'xtatish", callback_data=f"gquiz:admin_stop:{session_id}")],
         ]
     )
@@ -431,12 +473,19 @@ async def update_group_quiz_status(bot_obj: Bot, session_id: int) -> None:
             detail = "Savollar tayyorlanmoqda..."
         elif status == "active":
             detail = f"Joriy savol: <b>{current}/{total}</b>"
+            deadline = normalized_utc(session.question_deadline)
+            if deadline:
+                detail += f"\nQolgan vaqt: <b>{max(0, int((deadline - utcnow()).total_seconds()))} soniya</b>"
+            if session.pause_requested:
+                detail += "\n⏸ Joriy savoldan keyin pauza qilinadi."
+        elif status == "paused":
+            detail = f"Pauzada. Keyingi savol: <b>{current}/{total}</b>"
         else:
             detail = "Natijalar hisoblanmoqda..."
         if last_error:
             detail += "\n⚠️ Oxirgi amal bajarilmadi, avtomatik qayta urinilmoqda."
         text_value = f"📊 <b>{html.escape(title)}</b>\n\n{detail}"
-        markup = group_quiz_status_keyboard(session.id) if status in GROUP_QUIZ_LIVE_STATUSES else None
+        markup = group_quiz_status_keyboard(session.id, status, session.pause_requested) if status in GROUP_QUIZ_LIVE_STATUSES else None
 
     if message_id:
         try:
@@ -634,6 +683,7 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
             correct_option_id=correct_option_id,
             is_anonymous=False,
             allows_multiple_answers=False,
+            open_period=seconds,
             explanation=limit_poll_text(title, 200),
         )
     except Exception as exc:  # noqa: BLE001
@@ -664,9 +714,11 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
         if session and session.status == "active" and session.current_index == expected_index and question_row:
             question_row.poll_id = poll_message.poll.id if poll_message.poll else None
             question_row.message_id = poll_message.message_id
-            question_row.sent_at = utcnow()
+            sent_at = utcnow()
+            question_row.sent_at = sent_at
             question_row.last_error = None
             session.last_error = None
+            session.question_deadline = sent_at + timedelta(seconds=seconds)
             db.commit()
             accepted_delivery = True
     if not accepted_delivery:
@@ -675,8 +727,11 @@ async def send_group_quiz_question(bot_obj: Bot, session_id: int) -> None:
         except Exception:  # noqa: BLE001
             pass
         return
-    await update_group_quiz_status(bot_obj, session_id)
     spawn_background(advance_group_quiz_later(bot_obj, session_id, expected_index, seconds))
+    try:
+        await update_group_quiz_status(bot_obj, session_id)
+    except Exception:  # noqa: BLE001
+        logger.info("Quiz holati yangilanmadi; savol taymeri davom etadi", exc_info=True)
 
 
 async def retry_group_quiz_question(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
@@ -745,7 +800,6 @@ async def prepare_group_quiz_session(bot_obj: Bot, session_id: int) -> bool:
         session.last_error = None
         db.commit()
 
-    await update_group_quiz_status(bot_obj, session_id)
     await send_group_quiz_question(bot_obj, session_id)
     return True
 
@@ -780,7 +834,7 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
     await asyncio.sleep(seconds + 1)
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
-        if not session or session.status != "active":
+        if not session or session.status not in {"active", "paused"}:
             return
         deadline = normalized_utc(session.stop_vote_deadline)
         if not deadline or deadline > utcnow():
@@ -805,8 +859,8 @@ async def expire_stop_vote(bot_obj: Bot, session_id: int, seconds: int) -> None:
 
 
 async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index: int, seconds: int) -> None:
-    # Pollni Telegram open_period orqali emas, botning o'zi yopadi. Bu ayrim
-    # klientlarda vaqt chegarasida ovoz "aylanib qolishi"ning oldini oladi.
+    # Telegram taymerni ko'rsatadi; server taymeri uzilishdan tiklash va
+    # keyingi savolga ishonchli o'tish uchun zaxira nazorat bo'lib qoladi.
     await asyncio.sleep(seconds)
     with SessionLocal() as db:
         session = db.get(GroupQuizSession, session_id)
@@ -830,11 +884,13 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
             poll_closed = True
             break
         except TelegramBadRequest as exc:
-            # Poll oldinroq yopilgan yoki xabar o'chirilgan bo'lsa keyingi
-            # savolga o'tish xavfsiz; bu xatolar qayta urinish bilan tuzalmaydi.
-            logger.info("Guruh quiz polli Telegram tomonidan yopilmadi: session_id=%s error=%s", session_id, exc)
-            poll_closed = True
-            break
+            error_text = str(exc).casefold()
+            if any(marker in error_text for marker in ("poll has already been closed", "message to stop poll not found", "message not found")):
+                poll_closed = True
+                break
+            logger.warning("Guruh quiz pollini yopish rad etildi: session_id=%s error=%s", session_id, exc)
+            if close_attempt < 3:
+                await asyncio.sleep(1)
         except Exception:  # noqa: BLE001
             logger.warning(
                 "Guruh quiz pollini yopish urinishi bajarilmadi: session_id=%s attempt=%s",
@@ -857,6 +913,7 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
     # Poll yopilishidan sal oldin yuborilgan oxirgi poll_answer bazaga yozilsin.
     await asyncio.sleep(1)
     should_finish = False
+    should_pause = False
     with SessionLocal() as db:
         session = db.scalar(
             select(GroupQuizSession)
@@ -882,9 +939,20 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
             should_finish = True
         else:
             session.current_index = next_index
+            session.question_deadline = None
+            if session.pause_requested:
+                session.pause_requested = False
+                session.status = "paused"
+                should_pause = True
             db.commit()
     if should_finish:
         await send_group_quiz_results(bot_obj, session_id)
+        return
+    if should_pause:
+        try:
+            await update_group_quiz_status(bot_obj, session_id)
+        except Exception:  # noqa: BLE001
+            logger.info("Quiz pauza holati xabarga yozilmadi", exc_info=True)
         return
     await send_group_quiz_question(bot_obj, session_id)
 
@@ -892,14 +960,28 @@ async def advance_group_quiz_later(bot_obj: Bot, session_id: int, expected_index
 async def send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: bool = False) -> None:
     """Bitta quiz natijasini taymer va admin bir paytda ikki marta yuborishidan saqlaydi."""
     result_lock = group_quiz_result_locks.setdefault(session_id, asyncio.Lock())
-    async with result_lock:
-        await _send_group_quiz_results(bot_obj, session_id, stopped_early)
+    group_quiz_result_lock_users[session_id] = group_quiz_result_lock_users.get(session_id, 0) + 1
+    try:
+        async with result_lock:
+            await _send_group_quiz_results(bot_obj, session_id, stopped_early)
+    finally:
+        remaining_users = group_quiz_result_lock_users.get(session_id, 1) - 1
+        if remaining_users <= 0:
+            group_quiz_result_lock_users.pop(session_id, None)
+            group_quiz_result_locks.pop(session_id, None)
+        else:
+            group_quiz_result_lock_users[session_id] = remaining_users
 
 
 async def _send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early: bool = False) -> None:
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         if not session:
+            return
+        if session.result_delivered_at and session.result_message_id:
+            session.status = "finished"
+            session.last_error = None
+            db.commit()
             return
         session.status = "stopping"
         session.result_attempts += 1
@@ -1019,7 +1101,7 @@ async def _send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early:
         # Natija eski holat xabarini almashtirmaydi. Guruh a'zolariga darhol
         # bildirishnoma borishi va profil nomlari ko'k havola bo'lib ko'rinishi
         # uchun har doim alohida yangi HTML xabar yuboriladi.
-        await bot_obj.send_message(
+        result_message = await bot_obj.send_message(
             chat_id,
             result_text,
             parse_mode=ParseMode.HTML,
@@ -1039,6 +1121,14 @@ async def _send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early:
             spawn_background(retry_group_quiz_results(bot_obj, session_id, min(60, 5 * result_attempt)))
         return
 
+    with SessionLocal() as db:
+        session = db.get(GroupQuizSession, session_id)
+        if session:
+            session.result_message_id = result_message.message_id
+            session.result_delivered_at = utcnow()
+            session.last_error = None
+            db.commit()
+
     if status_message_id:
         try:
             await bot_obj.edit_message_text(
@@ -1054,8 +1144,12 @@ async def _send_group_quiz_results(bot_obj: Bot, session_id: int, stopped_early:
             logger.info("Quiz holati yakunlangan deb yangilanmadi", exc_info=True)
 
     with SessionLocal() as db:
-        db.execute(delete(GroupQuizSession).where(GroupQuizSession.id == session_id))
-        db.commit()
+        session = db.get(GroupQuizSession, session_id)
+        if session:
+            session.status = "finished"
+            session.finished_at = session.finished_at or utcnow()
+            session.question_deadline = None
+            db.commit()
 
 
 async def retry_group_quiz_results(bot_obj: Bot, session_id: int, seconds: int) -> None:
@@ -1526,6 +1620,7 @@ async def group_quiz_menu(message: Message) -> None:
             "pending_start": "boshlash uchun ovoz kutilmoqda",
             "starting": "quiz boshlanmoqda",
             "active": "quiz davom etmoqda",
+            "paused": "quiz pauzada",
             "stopping": "quiz yakunlanmoqda",
         }.get(active_status, "boshqa test jarayoni mavjud")
         await message.answer(f"Bu guruhda hozir {status_text}. Bir vaqtda faqat bitta test ishlaydi.")
@@ -1761,6 +1856,14 @@ async def group_quiz_stop(message: Message) -> None:
                         title = session.test_name_snapshot
                         db.commit()
                         action = "create_vote"
+            elif session.status == "paused":
+                if stops_immediately:
+                    session.status = "stopping"
+                    session.finished_at = utcnow()
+                    db.commit()
+                    action = "stop_now"
+                else:
+                    action = "paused_admin_only"
             else:
                 action = "finishing"
 
@@ -1784,6 +1887,9 @@ async def group_quiz_stop(message: Message) -> None:
         return
     if action == "finishing":
         await message.answer("Quiz hozir yakunlanmoqda.")
+        return
+    if action == "paused_admin_only":
+        await message.answer("Quiz pauzada. Uni faqat guruh admini /stop bilan yakunlay oladi.")
         return
     if action == "vote_exists":
         await message.answer("To'xtatish uchun ovoz berish allaqachon ochilgan. Yuqoridagi tugmani bosing.")
@@ -1828,7 +1934,7 @@ async def group_quiz_stop_vote(callback: CallbackQuery) -> None:
     with SessionLocal() as db:
         session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
         deadline = normalized_utc(session.stop_vote_deadline) if session else None
-        if not session or session.chat_id != callback.message.chat.id or session.status != "active" or not deadline or deadline <= utcnow():
+        if not session or session.chat_id != callback.message.chat.id or session.status not in {"active", "paused"} or not deadline or deadline <= utcnow():
             outcome = "expired"
         else:
             try:
@@ -1873,6 +1979,71 @@ async def group_quiz_stop_vote(callback: CallbackQuery) -> None:
             await callback.message.edit_reply_markup(reply_markup=group_vote_keyboard(session_id, "stop", count, required))
         except Exception:  # noqa: BLE001
             pass
+
+
+@router.callback_query(F.data.startswith("gquiz:pause:"))
+async def group_quiz_pause_toggle(callback: CallbackQuery) -> None:
+    if not callback.message or not callback.from_user or not is_group_chat(callback.message):
+        await safe_callback_answer(callback, "Bu amal faqat guruhda ishlaydi", show_alert=True)
+        return
+    if not await user_can_manage_group_quiz(callback.message, callback.from_user.id):
+        await safe_callback_answer(callback, "Faqat guruh admini boshqara oladi", show_alert=True)
+        return
+    try:
+        session_id = int(callback.data.rsplit(":", 1)[1])
+    except (TypeError, ValueError):
+        await safe_callback_answer(callback, "Quiz ma'lumoti noto'g'ri", show_alert=True)
+        return
+    outcome = "missing"
+    resume_question = False
+    with SessionLocal() as db:
+        session = db.scalar(
+            select(GroupQuizSession)
+            .where(GroupQuizSession.id == session_id, GroupQuizSession.chat_id == callback.message.chat.id)
+            .with_for_update()
+        )
+        if session and session.status == "paused":
+            session.status = "active"
+            session.pause_requested = False
+            session.last_error = None
+            db.commit()
+            outcome = "resumed"
+            resume_question = True
+        elif session and session.status == "active":
+            if session.pause_requested:
+                session.pause_requested = False
+                outcome = "cancelled_request"
+                db.commit()
+            else:
+                current = db.scalar(
+                    select(GroupQuizQuestion).where(
+                        GroupQuizQuestion.session_id == session.id,
+                        GroupQuizQuestion.order_index == session.current_index + 1,
+                    )
+                )
+                if current and current.message_id:
+                    session.pause_requested = True
+                    outcome = "requested"
+                else:
+                    session.status = "paused"
+                    outcome = "paused"
+                db.commit()
+    if outcome == "missing":
+        await safe_callback_answer(callback, "Faol quiz topilmadi", show_alert=True)
+        return
+    if resume_question:
+        spawn_background(send_group_quiz_question(callback.bot, session_id))
+    try:
+        await update_group_quiz_status(callback.bot, session_id)
+    except Exception:  # noqa: BLE001
+        logger.info("Pauza holati xabarga yozilmadi", exc_info=True)
+    messages = {
+        "resumed": "Quiz davom ettirildi",
+        "requested": "Joriy savoldan keyin pauza qilinadi",
+        "paused": "Quiz pauza qilindi",
+        "cancelled_request": "Pauza so‘rovi bekor qilindi",
+    }
+    await safe_callback_answer(callback, messages[outcome])
 
 
 @router.callback_query(F.data.startswith("gquiz:status:"))
@@ -1937,7 +2108,7 @@ async def group_quiz_admin_stop(callback: CallbackQuery) -> None:
             db.delete(session)
             db.commit()
             action = "cancelled"
-        elif session and session.status in {"active", "stopping"}:
+        elif session and session.status in {"active", "paused", "stopping"}:
             session.status = "stopping"
             session.finished_at = session.finished_at or utcnow()
             db.commit()
@@ -1968,6 +2139,11 @@ async def group_quiz_poll_answer(poll_answer: PollAnswer) -> None:
 def store_group_quiz_poll_answer(poll_answer: PollAnswer) -> bool:
     selected_option = int(poll_answer.option_ids[0])
     user = poll_answer.user
+    if not user:
+        # Kanal/guruh nomidan anonim berilgan ovozda shaxsiy Telegram ID yo'q;
+        # uni reytingga xavfsiz bog'lab bo'lmaydi, lekin update qayta aylanmaydi.
+        logger.info("Anonim poll javobi reytingga qo'shilmadi: poll_id=%s", poll_answer.poll_id)
+        return True
     with SessionLocal() as db:
         quiz_question = db.scalar(
             select(GroupQuizQuestion)
@@ -1999,7 +2175,11 @@ def store_group_quiz_poll_answer(poll_answer: PollAnswer) -> bool:
                 is_correct=is_correct_answer,
             )
         )
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return True
     return True
 
 
@@ -2080,10 +2260,19 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
                         current.last_error = None
                     recovery_actions.append(("send", session.id, 0, session.current_index))
                 else:
-                    sent_at = normalized_utc(current.sent_at) or now
-                    elapsed = max(0, int((now - sent_at).total_seconds()))
-                    seconds = max(0, session.question_seconds - elapsed)
+                    deadline = normalized_utc(session.question_deadline)
+                    if deadline:
+                        seconds = max(0, int((deadline - now).total_seconds()))
+                    else:
+                        sent_at = normalized_utc(current.sent_at) or now
+                        elapsed = max(0, int((now - sent_at).total_seconds()))
+                        seconds = max(0, session.question_seconds - elapsed)
                     recovery_actions.append(("advance", session.id, seconds, session.current_index))
+                stop_deadline = normalized_utc(session.stop_vote_deadline)
+                if stop_deadline:
+                    stop_seconds = max(0, int((stop_deadline - now).total_seconds()))
+                    recovery_actions.append(("stop_vote", session.id, stop_seconds, 0))
+            elif session.status == "paused":
                 stop_deadline = normalized_utc(session.stop_vote_deadline)
                 if stop_deadline:
                     stop_seconds = max(0, int((stop_deadline - now).total_seconds()))
@@ -2126,6 +2315,46 @@ async def recover_group_quizzes(bot_obj: Bot) -> None:
         logger.info("%s ta guruh quiz tiklash amali rejalashtirildi", len(recovery_actions))
 
 
+async def group_quiz_watchdog(bot_obj: Bot) -> None:
+    """Jarayon tirik paytda ham muddati o'tgan quizlarni davom ettiradi."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            now = utcnow()
+            with SessionLocal() as db:
+                overdue = list(
+                    db.execute(
+                        select(GroupQuizSession.id, GroupQuizSession.status, GroupQuizSession.current_index)
+                        .where(
+                            or_(
+                                GroupQuizSession.status == "stopping",
+                                (
+                                    (GroupQuizSession.status == "active")
+                                    & (GroupQuizSession.question_deadline.is_not(None))
+                                    & (GroupQuizSession.question_deadline <= now)
+                                ),
+                            )
+                        )
+                        .where(
+                            or_(
+                                GroupQuizSession.status != "stopping",
+                                GroupQuizSession.result_attempts < 5,
+                            )
+                        )
+                        .limit(100)
+                    ).all()
+                )
+            for session_id, status, current_index in overdue:
+                if status == "stopping":
+                    spawn_background(send_group_quiz_results(bot_obj, session_id))
+                else:
+                    spawn_background(advance_group_quiz_later(bot_obj, session_id, current_index, 0))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("Guruh quiz nazorati bajarilmadi")
+
+
 async def setup_bot() -> None:
     global bot, bot_username_confirmed, dp, resolved_bot_username
     if not settings.bot_token:
@@ -2144,6 +2373,8 @@ async def setup_bot() -> None:
         dp.include_router(router)
     await recover_group_quizzes(bot)
     await recover_telegram_updates()
+    spawn_background(telegram_recovery_loop())
+    spawn_background(group_quiz_watchdog(bot))
     if settings.normalized_webapp_url.startswith("https://") and settings.webhook_secret:
         webhook_url = f"{settings.normalized_webapp_url}/api/telegram/webhook"
         spawn_background(configure_telegram(bot, webhook_url))

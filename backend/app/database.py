@@ -55,6 +55,8 @@ def _configure_connection(dbapi_connection, connection_record) -> None:  # noqa:
         cursor.execute("SET statement_timeout TO '30s'")
         cursor.execute("SET idle_in_transaction_session_timeout TO '30s'")
     cursor.close()
+    if not database_url.startswith("sqlite"):
+        dbapi_connection.commit()
 
 
 def get_db() -> Generator[Session, None, None]:

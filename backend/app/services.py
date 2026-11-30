@@ -111,6 +111,9 @@ def create_attempt(
     requested_count: int | None = None,
     feedback_mode: str = "practice",
 ) -> Attempt:
+    # Bir foydalanuvchi ikki marta bosganda parallel active urinishlar
+    # yaratilmasligi uchun foydalanuvchi qatorini tranzaksiya oxirigacha qulflash.
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     existing_attempts = list(db.scalars(select(Attempt).where(Attempt.user_id == user.id, Attempt.finished_at.is_(None))))
     for existing in existing_attempts:
         db.delete(existing)
@@ -210,7 +213,9 @@ def attempt_explanation(item: AttemptQuestion) -> str | None:
 def auto_finish_if_expired(db: Session, attempt: Attempt) -> bool:
     remaining = remaining_seconds(attempt)
     if attempt.finished_at is None and remaining is not None and remaining <= 0:
-        finish_attempt(db, attempt)
+        locked_attempt = db.scalar(select(Attempt).where(Attempt.id == attempt.id).with_for_update())
+        if locked_attempt and locked_attempt.finished_at is None:
+            finish_attempt(db, locked_attempt)
         return True
     return False
 
@@ -229,6 +234,7 @@ def serialize_attempt(attempt: Attempt, include_correct_for_answered: bool = Tru
             {
                 "id": item.id,
                 "question_id": item.question_id or item.id,
+                "attempt_question_id": item.id,
                 "order_index": item.order_index,
                 "question_text": item.question_text_snapshot,
                 "answers": answers,
@@ -321,7 +327,7 @@ def submit_answer_by_id(db: Session, attempt_id: int, user_id: int, question_id:
     item = db.scalar(
         select(AttemptQuestion).where(
             AttemptQuestion.attempt_id == attempt.id,
-            or_(AttemptQuestion.question_id == question_id, AttemptQuestion.id == question_id),
+            AttemptQuestion.id == question_id,
         ).with_for_update()
     )
     if not item:
@@ -450,7 +456,7 @@ def submit_classification_by_id(db: Session, attempt_id: int, user: User, questi
     item = db.scalar(
         select(AttemptQuestion).where(
             AttemptQuestion.attempt_id == attempt.id,
-            or_(AttemptQuestion.question_id == question_id, AttemptQuestion.id == question_id),
+            AttemptQuestion.id == question_id,
         ).with_for_update()
     )
     if not item or not item.question_id:
@@ -670,6 +676,7 @@ def finish_attempt_by_id(db: Session, attempt_id: int, user_id: int) -> dict[str
 
 
 def create_mistake_attempt(db: Session, user: User, source_attempt_id: int) -> Attempt:
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     now = datetime.now(timezone.utc)
     cached = db.scalar(
         select(AttemptResultCache).where(

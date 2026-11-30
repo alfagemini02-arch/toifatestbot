@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from starlette.concurrency import run_in_threadpool
 
 from .config import get_settings
-from .database import get_db
+from .database import SessionLocal, engine, get_db
 from .deps import get_current_admin
 from .importers import ParsedQuestion, parse_uploaded_file
 from .models import (
@@ -19,9 +19,11 @@ from .models import (
     DailyTestStat,
     ErrorReport,
     GroupQuizSession,
+    ImportChunkReceipt,
     Question,
     Source,
     TelegramGroup,
+    TelegramUpdateReceipt,
     Test,
     TestAttemptStat,
     TestRule,
@@ -75,12 +77,13 @@ def _test_or_404(db: Session, test_id: int) -> Test:
     return test
 
 
-def _question_counts(db: Session) -> dict[int, int]:
+def _question_counts(db: Session, source_ids: list[int] | None = None) -> dict[int, int]:
+    query = select(Question.source_id, func.count(Question.id)).group_by(Question.source_id)
+    if source_ids is not None:
+        query = query.where(Question.source_id.in_(source_ids))
     return {
         source_id: int(count)
-        for source_id, count in db.execute(
-            select(Question.source_id, func.count(Question.id)).group_by(Question.source_id)
-        ).all()
+        for source_id, count in db.execute(query).all()
     }
 
 
@@ -140,6 +143,35 @@ def stats(db: Session = Depends(get_db)) -> dict:
     return admin_dashboard_stats(db)
 
 
+@router.get("/diagnostics")
+def diagnostics(db: Session = Depends(get_db)) -> dict:
+    pool = engine.pool
+    def pool_value(name: str) -> int | None:
+        method = getattr(pool, name, None)
+        return int(method()) if callable(method) else None
+    update_counts = {
+        status: int(count)
+        for status, count in db.execute(
+            select(TelegramUpdateReceipt.status, func.count(TelegramUpdateReceipt.update_id))
+            .where(TelegramUpdateReceipt.status.in_(("pending", "processing", "failed")))
+            .group_by(TelegramUpdateReceipt.status)
+        ).all()
+    }
+    return {
+        "database": {
+            "dialect": engine.dialect.name,
+            "pool_size": pool_value("size"),
+            "checked_out": pool_value("checkedout"),
+            "overflow": pool_value("overflow"),
+        },
+        "telegram_updates": {status: update_counts.get(status, 0) for status in ("pending", "processing", "failed")},
+        "live_group_quizzes": int(
+            db.scalar(select(func.count(GroupQuizSession.id)).where(GroupQuizSession.status.in_(("pending_start", "starting", "active", "stopping")))) or 0
+        ),
+        "generated_at": utcnow().isoformat(),
+    }
+
+
 @router.get("/telegram-groups")
 def list_telegram_groups(db: Session = Depends(get_db)) -> list[dict]:
     groups = list(db.scalars(select(TelegramGroup).order_by(TelegramGroup.created_at.desc())))
@@ -167,25 +199,33 @@ def list_group_quizzes(db: Session = Depends(get_db)) -> list[dict]:
             "updated_at": session.updated_at.isoformat() if session.updated_at else None,
             "last_error": session.last_error,
             "result_attempts": session.result_attempts,
+            "question_deadline": session.question_deadline.isoformat() if session.question_deadline else None,
+            "result_message_id": session.result_message_id,
+            "result_delivered_at": session.result_delivered_at.isoformat() if session.result_delivered_at else None,
         }
         for session in sessions
     ]
 
 
 @router.post("/group-quizzes/{session_id}/finish")
-async def finish_group_quiz(session_id: int, db: Session = Depends(get_db)) -> dict:
-    session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
-    if not session:
-        raise HTTPException(status_code=404, detail="Guruh quizi topilmadi")
-    session.status = "stopping"
-    session.finished_at = session.finished_at or utcnow()
-    db.commit()
+async def finish_group_quiz(session_id: int) -> dict:
+    await run_in_threadpool(lambda: _mark_group_quiz_stopping(session_id))
     from . import bot as bot_module
 
     if not bot_module.bot:
         raise HTTPException(status_code=503, detail="Telegram bot ulanmagan")
     await bot_module.send_group_quiz_results(bot_module.bot, session_id, stopped_early=True)
     return {"finished": True}
+
+
+def _mark_group_quiz_stopping(session_id: int) -> None:
+    with SessionLocal() as db:
+        session = db.scalar(select(GroupQuizSession).where(GroupQuizSession.id == session_id).with_for_update())
+        if not session:
+            raise HTTPException(status_code=404, detail="Guruh quizi topilmadi")
+        session.status = "stopping"
+        session.finished_at = session.finished_at or utcnow()
+        db.commit()
 
 
 @router.post("/telegram-groups", status_code=201)
@@ -284,9 +324,14 @@ def delete_report(report_id: int, db: Session = Depends(get_db)) -> dict:
 
 @router.get("/sources")
 def list_sources(db: Session = Depends(get_db)) -> list[dict]:
-    question_count = select(func.count(Question.id)).where(Question.source_id == Source.id).correlate(Source).scalar_subquery()
-    rule_count = select(func.count(TestRule.id)).where(TestRule.source_id == Source.id).correlate(Source).scalar_subquery()
-    rows = db.execute(select(Source, question_count.label("question_count"), rule_count.label("rule_count")).order_by(Source.name)).all()
+    question_counts = select(Question.source_id, func.count(Question.id).label("count")).group_by(Question.source_id).subquery()
+    rule_counts = select(TestRule.source_id, func.count(TestRule.id).label("count")).group_by(TestRule.source_id).subquery()
+    rows = db.execute(
+        select(Source, func.coalesce(question_counts.c.count, 0), func.coalesce(rule_counts.c.count, 0))
+        .outerjoin(question_counts, question_counts.c.source_id == Source.id)
+        .outerjoin(rule_counts, rule_counts.c.source_id == Source.id)
+        .order_by(Source.name)
+    ).all()
     return [
         {
             "id": source.id,
@@ -301,7 +346,10 @@ def list_sources(db: Session = Depends(get_db)) -> list[dict]:
 
 @router.post("/sources", status_code=201)
 def create_source(payload: SourceCreate, db: Session = Depends(get_db)) -> dict:
-    source = Source(name=payload.name.strip())
+    clean_name = payload.name.strip()
+    if db.scalar(select(Source.id).where(func.lower(Source.name) == clean_name.casefold())):
+        raise HTTPException(status_code=409, detail="Bunday nomli manba mavjud")
+    source = Source(name=clean_name)
     db.add(source)
     try:
         db.commit()
@@ -315,7 +363,11 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)) -> dict:
 @router.put("/sources/{source_id}")
 def update_source(source_id: int, payload: SourceUpdate, db: Session = Depends(get_db)) -> dict:
     source = _source_or_404(db, source_id)
-    source.name = payload.name.strip()
+    clean_name = payload.name.strip()
+    duplicate_id = db.scalar(select(Source.id).where(func.lower(Source.name) == clean_name.casefold(), Source.id != source_id))
+    if duplicate_id:
+        raise HTTPException(status_code=409, detail="Bunday nomli manba mavjud")
+    source.name = clean_name
     try:
         db.commit()
     except IntegrityError as exc:
@@ -348,7 +400,7 @@ def source_questions(
     difficulty: str = "",
     answer_count: str = "",
     page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=0, le=5000)] = 20,
+    page_size: Annotated[int, Query(ge=0, le=100)] = 20,
     db: Session = Depends(get_db),
 ) -> dict:
     source = _source_or_404(db, source_id)
@@ -372,8 +424,8 @@ def source_questions(
         count_query = count_query.where(answer_count_subquery == parsed_answer_count)
     total = db.scalar(count_query) or 0
     ordered = query.order_by(Question.id.desc())
-    if page_size:
-        ordered = ordered.offset((page - 1) * page_size).limit(page_size)
+    effective_page_size = page_size or 100
+    ordered = ordered.offset((page - 1) * effective_page_size).limit(effective_page_size)
     questions = list(db.scalars(ordered).unique())
     topics = [value for value in db.scalars(select(Question.topic).where(Question.source_id == source_id, Question.topic.is_not(None)).distinct().order_by(Question.topic))]
     answer_count_rows = db.execute(
@@ -388,9 +440,9 @@ def source_questions(
         "source": {"id": source.id, "name": source.name},
         "items": [serialize_question(question) for question in questions],
         "page": page,
-        "page_size": page_size,
+        "page_size": effective_page_size,
         "total": total,
-        "pages": 1 if not page_size else max(1, (total + page_size - 1) // page_size),
+        "pages": max(1, (total + effective_page_size - 1) // effective_page_size),
         "filters": {"topics": topics, "difficulties": ["easy", "medium", "hard"], "answer_counts": answer_counts},
     }
 
@@ -398,12 +450,24 @@ def source_questions(
 @router.get("/sources/{source_id}/duplicates")
 def source_duplicates(source_id: int, db: Session = Depends(get_db)) -> dict:
     source = _source_or_404(db, source_id)
+    duplicate_keys = list(
+        db.scalars(
+            select(Question.normalized_key)
+            .where(Question.source_id == source_id, Question.normalized_key.is_not(None))
+            .group_by(Question.normalized_key)
+            .having(func.count(Question.id) > 1)
+        )
+    )
     light_groups: dict[str, list[int]] = defaultdict(list)
-    for question_id, question_text in db.execute(
-        select(Question.id, Question.question_text).where(Question.source_id == source_id).order_by(Question.id)
-    ).all():
-        light_groups[normalize_question_key(question_text)].append(question_id)
-    duplicate_ids = [question_id for ids in light_groups.values() if len(ids) > 1 for question_id in ids]
+    if duplicate_keys:
+        for question_id, normalized_key in db.execute(
+            select(Question.id, Question.normalized_key)
+            .where(Question.source_id == source_id, Question.normalized_key.in_(duplicate_keys))
+            .order_by(Question.id)
+        ).all():
+            if normalized_key:
+                light_groups[normalized_key].append(question_id)
+    duplicate_ids = [question_id for ids in light_groups.values() for question_id in ids]
     loaded = {
         question.id: question
         for question in db.scalars(
@@ -435,21 +499,30 @@ def source_duplicates(source_id: int, db: Session = Depends(get_db)) -> dict:
 @router.post("/sources/{source_id}/duplicates/deduplicate")
 def deduplicate_source(source_id: int, db: Session = Depends(get_db)) -> dict:
     _source_or_404(db, source_id)
-    questions = list(
-        db.scalars(select(Question).where(Question.source_id == source_id).order_by(Question.id))
+    duplicate_keys = list(
+        db.scalars(
+            select(Question.normalized_key)
+            .where(Question.source_id == source_id, Question.normalized_key.is_not(None))
+            .group_by(Question.normalized_key)
+            .having(func.count(Question.id) > 1)
+        )
     )
-    groups: dict[str, list[Question]] = defaultdict(list)
-    for question in questions:
-        groups[normalize_question_key(question.question_text)].append(question)
-
+    groups: dict[str, list[int]] = defaultdict(list)
+    if duplicate_keys:
+        for question_id, normalized_key in db.execute(
+            select(Question.id, Question.normalized_key)
+            .where(Question.source_id == source_id, Question.normalized_key.in_(duplicate_keys))
+            .order_by(Question.id)
+        ).all():
+            if normalized_key:
+                groups[normalized_key].append(question_id)
     delete_ids: list[int] = []
-    for items in groups.values():
-        if len(items) > 1:
-            delete_ids.extend(question.id for question in items[1:])
+    for ids in groups.values():
+        delete_ids.extend(ids[1:])
     if delete_ids:
         db.execute(delete(Question).where(Question.id.in_(delete_ids)))
         db.commit()
-    return {"deleted": len(delete_ids), "kept": sum(1 for items in groups.values() if len(items) > 1)}
+    return {"deleted": len(delete_ids), "kept": len(groups)}
 
 
 @router.get("/questions/{question_id}")
@@ -554,13 +627,23 @@ def global_search(
 
 
 def _validate_test_rules(db: Session, payload: TestInput) -> None:
+    source_ids = [rule.source_id for rule in payload.rules]
+    rows = db.execute(
+        select(Source.id, Source.name, func.count(Question.id))
+        .outerjoin(Question, Question.source_id == Source.id)
+        .where(Source.id.in_(source_ids))
+        .group_by(Source.id, Source.name)
+    ).all()
+    available_by_source = {source_id: (name, int(count)) for source_id, name, count in rows}
+    missing = set(source_ids) - set(available_by_source)
+    if missing:
+        raise HTTPException(status_code=404, detail="Tanlangan manbalardan biri topilmadi")
     for rule in payload.rules:
-        source = _source_or_404(db, rule.source_id)
-        available = db.scalar(select(func.count(Question.id)).where(Question.source_id == source.id)) or 0
+        source_name, available = available_by_source[rule.source_id]
         if rule.question_count > available:
             raise HTTPException(
                 status_code=422,
-                detail=f"'{source.name}' manbasida {available} ta savol bor, {rule.question_count} ta so'ralgan",
+                detail=f"'{source_name}' manbasida {available} ta savol bor, {rule.question_count} ta so'ralgan",
             )
 
 
@@ -620,7 +703,7 @@ def create_test(payload: TestInput, db: Session = Depends(get_db)) -> dict:
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="Bunday nomli test mavjud") from exc
-    return serialize_test(_test_or_404(db, test.id), available_counts=_question_counts(db))
+    return serialize_test(_test_or_404(db, test.id), available_counts=_question_counts(db, [rule.source_id for rule in payload.rules]))
 
 
 @router.put("/tests/{test_id}")
@@ -642,7 +725,8 @@ def update_test(test_id: int, payload: TestInput, db: Session = Depends(get_db))
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="Bunday nomli test mavjud") from exc
-    return serialize_test(_test_or_404(db, test.id), available_counts=_question_counts(db))
+    db.expire(test, ["rules"])
+    return serialize_test(_test_or_404(db, test.id), available_counts=_question_counts(db, [rule.source_id for rule in payload.rules]))
 
 
 @router.delete("/tests/{test_id}")
@@ -660,7 +744,6 @@ async def parse_import(
     file: Annotated[UploadFile, File(...)],
     source_id: Annotated[int | None, Form()] = None,
     db_mode: Annotated[str, Form()] = "single",
-    db: Session = Depends(get_db),
 ) -> dict:
     filename = file.filename or ""
     suffix = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
@@ -669,38 +752,14 @@ async def parse_import(
     content = await file.read(settings.upload_limit_bytes + 1)
     if len(content) > settings.upload_limit_bytes:
         raise HTTPException(status_code=413, detail=f"Fayl hajmi {settings.max_upload_mb} MB dan oshmasligi kerak")
-    if source_id:
-        _source_or_404(db, source_id)
     try:
         parsed = await run_in_threadpool(lambda: parse_uploaded_file(filename, content, db_mode=db_mode))
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    if source_id:
-        incoming_keys = {normalize_question_key(item.question) for item in parsed}
-        existing = set(
-            db.scalars(
-                select(Question.normalized_key).where(
-                    Question.source_id == source_id,
-                    Question.normalized_key.in_(incoming_keys),
-                )
-            )
-        )
-        for item in parsed:
-            item.duplicate_in_database = normalize_question_key(item.question) in existing
-    elif db_mode == "full":
-        source_names = {item.source_name.casefold() for item in parsed if item.source_name}
-        incoming_keys = {normalize_question_key(item.question) for item in parsed}
-        source_groups: dict[str, set[str]] = defaultdict(set)
-        for source_name, normalized_key in db.execute(
-            select(Source.name, Question.normalized_key)
-            .join(Question, Question.source_id == Source.id)
-            .where(func.lower(Source.name).in_(source_names), Question.normalized_key.in_(incoming_keys))
-        ).all():
-            source_groups[source_name.casefold()].add(normalized_key)
-        for item in parsed:
-            if item.source_name:
-                item.duplicate_in_database = normalize_question_key(item.question) in source_groups[item.source_name.casefold()]
+    if len(parsed) > 5_000:
+        raise HTTPException(status_code=413, detail="Bitta importda eng ko‘pi 5 000 ta savol bo‘lishi mumkin")
+    await run_in_threadpool(lambda: _mark_import_database_duplicates(parsed, source_id, db_mode))
 
     valid_count = sum(1 for item in parsed if item.valid)
     return {
@@ -715,19 +774,71 @@ async def parse_import(
     }
 
 
+def _mark_import_database_duplicates(parsed: list[ParsedQuestion], source_id: int | None, db_mode: str) -> None:
+    with SessionLocal() as db:
+        if source_id:
+            _source_or_404(db, source_id)
+            incoming_keys = {normalize_question_key(item.question) for item in parsed}
+            existing: set[str] = set()
+            incoming_list = list(incoming_keys)
+            for start in range(0, len(incoming_list), 500):
+                existing.update(
+                    db.scalars(
+                        select(Question.normalized_key).where(
+                            Question.source_id == source_id,
+                            Question.normalized_key.in_(incoming_list[start : start + 500]),
+                        )
+                    )
+                )
+            for item in parsed:
+                item.duplicate_in_database = normalize_question_key(item.question) in existing
+        elif db_mode == "full":
+            source_names = {item.source_name.casefold() for item in parsed if item.source_name}
+            incoming_keys = {normalize_question_key(item.question) for item in parsed}
+            source_groups: dict[str, set[str]] = defaultdict(set)
+            incoming_list = list(incoming_keys)
+            for start in range(0, len(incoming_list), 500):
+                for source_name, normalized_key in db.execute(
+                    select(Source.name, Question.normalized_key)
+                    .join(Question, Question.source_id == Source.id)
+                    .where(
+                        func.lower(Source.name).in_(source_names),
+                        Question.normalized_key.in_(incoming_list[start : start + 500]),
+                    )
+                ).all():
+                    source_groups[source_name.casefold()].add(normalized_key)
+            for item in parsed:
+                if item.source_name:
+                    item.duplicate_in_database = normalize_question_key(item.question) in source_groups[item.source_name.casefold()]
+
+
 def _resolve_import_source(db: Session, requested_name: str) -> Source:
     base_name = requested_name.strip() or "Import"
     source = db.scalar(select(Source).where(func.lower(Source.name) == base_name.lower()))
     if source:
         return source
     source = Source(name=base_name)
-    db.add(source)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(source)
+            db.flush()
+    except IntegrityError:
+        source = db.scalar(select(Source).where(func.lower(Source.name) == base_name.lower()))
+        if not source:
+            raise
     return source
 
 
 @router.post("/import/commit")
 def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -> dict:
+    previous = db.scalar(
+        select(ImportChunkReceipt).where(
+            ImportChunkReceipt.operation_id == payload.operation_id,
+            ImportChunkReceipt.chunk_index == payload.chunk_index,
+        )
+    )
+    if previous:
+        return {"added": previous.added, "skipped": previous.skipped, "replayed": True}
     if not payload.create_sources_from_file and not payload.source_id and not payload.new_source_name:
         raise HTTPException(status_code=422, detail="Manba tanlang yoki yangi manba nomini kiriting")
 
@@ -750,7 +861,13 @@ def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -
             duplicate_in_database=item.duplicate_in_database,
             source_name=item.source_name,
         )
-        if not parsed.valid or len(item.answers) < 2 or sum(1 for answer in item.answers if answer.correct) != 1:
+        if (
+            not parsed.valid
+            or not item.question.strip()
+            or len(item.answers) < 2
+            or any(not answer.text.strip() for answer in item.answers)
+            or sum(1 for answer in item.answers if answer.correct) != 1
+        ):
             skipped += 1
             continue
         if payload.skip_duplicates and (item.duplicate_in_file or item.duplicate_in_database):
@@ -795,5 +912,18 @@ def commit_import(payload: ImportCommitRequest, db: Session = Depends(get_db)) -
         )
         db.add(question)
         added += 1
-    db.commit()
-    return {"added": added, "skipped": skipped}
+    db.add(ImportChunkReceipt(operation_id=payload.operation_id, chunk_index=payload.chunk_index, added=added, skipped=skipped))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        previous = db.scalar(
+            select(ImportChunkReceipt).where(
+                ImportChunkReceipt.operation_id == payload.operation_id,
+                ImportChunkReceipt.chunk_index == payload.chunk_index,
+            )
+        )
+        if previous:
+            return {"added": previous.added, "skipped": previous.skipped, "replayed": True}
+        raise
+    return {"added": added, "skipped": skipped, "replayed": False}

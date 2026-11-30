@@ -135,23 +135,25 @@ class ReportStatusUpdate(BaseModel):
 
 
 class ImportAnswer(BaseModel):
-    text: str
+    text: Annotated[str, Field(max_length=5000)]
     correct: bool = False
 
 
 class ImportQuestion(BaseModel):
-    question: str
-    answers: list[ImportAnswer]
+    question: Annotated[str, Field(max_length=20000)]
+    answers: Annotated[list[ImportAnswer], Field(max_length=20)]
     valid: bool = True
-    problems: list[str] = Field(default_factory=list)
+    problems: Annotated[list[str], Field(max_length=20)] = Field(default_factory=list)
     duplicate_in_file: bool = False
     duplicate_in_database: bool = False
-    source_name: str | None = None
+    source_name: Annotated[str | None, Field(max_length=255)] = None
 
 
 class ImportCommitRequest(BaseModel):
+    operation_id: Annotated[str, Field(min_length=8, max_length=64)]
+    chunk_index: Annotated[int, Field(ge=0, le=100000)]
     source_id: int | None = None
     new_source_name: str | None = None
     create_sources_from_file: bool = False
     skip_duplicates: bool = True
-    questions: list[ImportQuestion]
+    questions: Annotated[list[ImportQuestion], Field(min_length=1, max_length=200)]

@@ -73,6 +73,8 @@ class Question(Base):
     __table_args__ = (
         Index("idx_question_source_text", "source_id", "question_text"),
         Index("idx_question_source_normalized", "source_id", "normalized_key"),
+        Index("idx_question_source_topic", "source_id", "topic"),
+        Index("idx_question_source_difficulty", "source_id", "difficulty"),
     )
 
 
@@ -158,11 +160,15 @@ class GroupQuizSession(Base):
     stop_vote_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_vote_message_id: Mapped[int | None] = mapped_column(BigInteger)
     status_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    question_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    pause_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     started_by_tg_id: Mapped[int | None] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     result_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    result_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    result_delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -302,6 +308,21 @@ class TelegramUpdateReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("idx_telegram_update_status_updated", "status", "updated_at"),)
+
+
+class ImportChunkReceipt(Base):
+    __tablename__ = "import_chunk_receipts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    added: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+    __table_args__ = (UniqueConstraint("operation_id", "chunk_index", name="uq_import_operation_chunk"),)
 
 
 class DailyTestStat(Base):

@@ -83,4 +83,8 @@ def get_current_admin(
     admin = db.scalar(select(Admin).where(Admin.id == int(payload["sub"])))
     if not admin:
         raise HTTPException(status_code=401, detail="Admin topilmadi")
+    # Faqat autentifikatsiya uchun ochilgan tranzaksiyani handler davomida
+    # (masalan, katta fayl tahlilida) pool ulanishiga osib qo'ymaslik.
+    db.expunge(admin)
+    db.rollback()
     return admin
