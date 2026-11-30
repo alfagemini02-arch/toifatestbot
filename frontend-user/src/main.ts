@@ -27,6 +27,7 @@ type Answer = { id: number; text: string; correct?: boolean };
 type AttemptQuestion = {
   id: number;
   question_id: number;
+  attempt_question_id: number;
   order_index: number;
   question_text: string;
   explanation?: string | null;
@@ -383,7 +384,7 @@ async function answerCurrent(answerId: number): Promise<void> {
   renderAttempt();
   try {
     const result = await api<{ accepted: boolean; is_correct?: boolean; correct_answer_id?: number; selected_answer_id: number; explanation?: string | null }>(`/api/attempts/${currentAttempt.id}/answer`, {
-      method: 'POST', body: JSON.stringify({ question_id: question.question_id, answer_id: answerId }),
+      method: 'POST', body: JSON.stringify({ question_id: question.attempt_question_id, answer_id: answerId }),
     });
     question.selected_answer_id = result.selected_answer_id;
     question.is_correct = result.is_correct ?? null;
@@ -417,7 +418,7 @@ async function classifyCurrent(appeared: boolean): Promise<void> {
   try {
     const result = await api<{ selected_answer_id: number; appeared: boolean; appeared_count: number; promoted: boolean }>(`/api/attempts/${currentAttempt.id}/classification`, {
       method: 'POST',
-      body: JSON.stringify({ question_id: question.question_id, appeared }),
+      body: JSON.stringify({ question_id: question.attempt_question_id, appeared }),
     });
     question.selected_answer_id = result.selected_answer_id;
     question.is_correct = result.appeared;
